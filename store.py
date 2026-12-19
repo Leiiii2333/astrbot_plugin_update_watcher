@@ -261,7 +261,7 @@ class WatcherStore:
             INSERT INTO subscriptions (
                 umo, source_key, source_type, url, name, css_selector,
                 summary_enabled, enabled, baseline_seeded, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 umo,
@@ -272,6 +272,7 @@ class WatcherStore:
                 clean_sel,
                 int(bool(summary_enabled)),
                 int(bool(enabled)),
+                1 if stype in ("ftc_rules", "frc_rules") else 0,
                 now,
                 now,
             ),
