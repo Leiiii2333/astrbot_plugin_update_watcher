@@ -57,7 +57,7 @@
     "description": "自动提取新 Team Update PDF 正文用于摘要",
     "type": "bool",
     "default": true,
-    "hint": "仅对新检测到的 Team Update PDF（<=2MB，最多4页）按需抓取，静默基线阶段不会下载 PDF。"
+    "hint": "仅对新检测到的 Team Update PDF（<=8MB，最多 10 页，兼容 application/octet-stream，按 %PDF- 魔数校验）按需抓取，静默基线阶段不会下载 PDF。"
   },
   "seen_retention_days": {
     "description": "已见条目去重保留天数",
@@ -75,7 +75,7 @@
     "description": "单次轮询每个订阅最多推送条数",
     "type": "int",
     "default": 5,
-    "hint": "防止源站批量发布导致群内刷屏，超出部分仍会记为已见或按最新优先推送。"
+    "hint": "防止源站批量发布导致群内刷屏；超出部分不标记已送达，会在卡片中提示“另有 N 条”并顺延到下一轮继续推送。"
   },
   "preconfigured_subscriptions": {
     "description": "预置订阅列表（JSON 对象数组）",

@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 import hashlib
 import io
 import ipaddress
 import json
+import logging
 import re
 import socket
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import feedparser
 import httpx
@@ -26,8 +29,11 @@ except Exception:  # pragma: no cover - optional runtime dependency
 
 FTC_GAME_URL = "https://ftc-resources.firstinspires.org/ftc/game"
 DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; AstrBotUpdateWatcher/1.0)"
-MAX_FTC_PDF_BYTES = 2 * 1024 * 1024  # 2 MB cap for Team Update PDF excerpts
+MAX_FTC_PDF_BYTES = 8 * 1024 * 1024  # 8 MB cap for Team Update PDF excerpts
+DEFAULT_FTC_PDF_MAX_PAGES = 10
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # streaming cap for HTML/RSS responses
 MAX_REDIRECTS = 5
+logger = logging.getLogger(__name__)
 
 _ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 _REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
@@ -66,6 +72,10 @@ class SSRFBlockedError(ValueError):
     """Raised when a watched URL violates the SSRF security policy."""
 
 
+class ResponseTooLargeError(ValueError):
+    """Raised when a response body exceeds the streaming size limit."""
+
+
 def _normalize_host(raw_host: str) -> str:
     host = (raw_host or "").strip().lower()
     if host.startswith("[") and host.endswith("]"):
@@ -82,6 +92,57 @@ def _try_parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | 
         return ipaddress.ip_address(host)
     except ValueError:
         return None
+
+
+_TRACKING_PARAMS = frozenset({
+    "spm", "from", "share_token", "vd_source", "fbclid", "gclid", "yclid",
+    "mc_cid", "mc_eid", "ref", "ref_src", "source", "feature", "si", "igshid",
+    "_hsenc", "_hsmi", "mkt_tok", "scm", "nsukey", "wxshare_count",
+    "share_source", "share_medium", "share_plat", "share_tag", "timestamp",
+})
+_TRACKING_PREFIXES = ("utm_", "pk_", "mtm_")
+
+
+def clean_tracking_params(url: str) -> str:
+    """Strip common tracking query parameters (utm_*/spm/fbclid/...) from a URL."""
+    text = (url or "").strip()
+    if not text:
+        return ""
+    parts = urlsplit(text)
+    if not parts.query:
+        return text
+    kept: list[tuple[str, str]] = []
+    for key, value in parse_qsl(parts.query, keep_blank_values=True):
+        low = key.lower()
+        if low in _TRACKING_PARAMS or low.startswith(_TRACKING_PREFIXES):
+            continue
+        kept.append((key, value))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), parts.fragment))
+
+
+def validate_css_selector(selector: str) -> str:
+    """Validate and normalize a CSS selector for webpage subscriptions."""
+    text = (selector or "").strip()
+    if len(text) > 200:
+        raise ValueError("CSS 选择器过长（最多 200 字符）。")
+    if text:
+        try:
+            BeautifulSoup("<div></div>", "html.parser").select(text)
+        except Exception as exc:  # noqa: BLE001 - soupsieve raises several error types
+            raise ValueError(f"无效的 CSS 选择器: {exc}") from exc
+    return text
+
+
+def _format_published_utc8(parsed_time: Any) -> tuple[str, float | None]:
+    """Return ``(UTC+8 formatted string, UTC timestamp)`` for feedparser time tuples."""
+    if not parsed_time:
+        return "", None
+    try:
+        stamp = float(calendar.timegm(tuple(parsed_time)[:9]))
+        formatted = datetime.fromtimestamp(stamp, tz=timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+        return formatted, stamp
+    except (TypeError, ValueError, OverflowError):
+        return "", None
 
 
 def _is_blocked_ip(
@@ -210,6 +271,7 @@ class FeedItem:
     content_hash: str = ""
     excerpt: str = ""
     category: str = ""
+    image_url: str = ""
 
 
 @dataclass(slots=True)
@@ -409,11 +471,14 @@ def parse_ftc_game_html(
 def extract_pdf_excerpt(
     pdf_bytes: bytes,
     *,
-    max_pages: int = 4,
+    max_pages: int = DEFAULT_FTC_PDF_MAX_PAGES,
     max_chars: int = 5000,
 ) -> str:
-    """Extract clean text excerpt from a small PDF using ``pypdf`` if available."""
-    if PdfReader is None or not pdf_bytes:
+    """Extract clean text excerpt from a PDF using ``pypdf`` if available."""
+    if PdfReader is None:
+        logger.warning("pypdf 不可用，无法提取 PDF 正文。")
+        return ""
+    if not pdf_bytes:
         return ""
     try:
         reader = PdfReader(io.BytesIO(pdf_bytes))
@@ -428,9 +493,115 @@ def extract_pdf_excerpt(
             if total >= max_chars:
                 break
         return "\n\n".join(chunks).strip()[:max_chars]
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - malformed PDFs vary widely
+        logger.warning("PDF 文本提取失败: %s", exc)
         return ""
 
+
+def parse_rss_feed(
+    content: bytes,
+    *,
+    url: str,
+    source_key: str,
+    max_excerpt_chars: int = 2000,
+) -> FetchResult:
+    """Parse RSS/Atom bytes (sync; call via ``asyncio.to_thread`` from async code)."""
+    parsed = feedparser.parse(content)
+    if getattr(parsed, "bozo", False):
+        logger.warning("RSS 解析告警（bozo）%s: %s", url, getattr(parsed, "bozo_exception", ""))
+    feed_title = _collapse_ws(getattr(parsed.feed, "title", "") or "")
+    rows: list[tuple[float, int, FeedItem]] = []
+    seen_ids: set[str] = set()
+    seen_links: set[str] = set()
+    for order, entry in enumerate(parsed.entries):
+        title = _collapse_ws(str(entry.get("title", "") or "(无标题)"))
+        link = clean_tracking_params(str(entry.get("link", "") or url).strip()) or url
+        parsed_time = entry.get("published_parsed") or entry.get("updated_parsed")
+        formatted, stamp = _format_published_utc8(parsed_time)
+        published = formatted or _collapse_ws(str(entry.get("published") or entry.get("updated") or ""))
+        raw_id = str(entry.get("id") or entry.get("guid") or link).strip()
+        if not raw_id:
+            raw_id = f"{title}|{published}"
+        item_id = f"rss:{_sha256_hex(raw_id)[:16]}"
+        if item_id in seen_ids or (link and link in seen_links):
+            continue
+        seen_ids.add(item_id)
+        if link:
+            seen_links.add(link)
+        raw_summary = ""
+        if entry.get("summary"):
+            raw_summary = str(entry.get("summary"))
+        elif entry.get("content"):
+            content_list = entry.get("content")
+            if isinstance(content_list, list) and content_list:
+                raw_summary = str(content_list[0].get("value", ""))
+        excerpt = _html_to_text(raw_summary, max_chars=max_excerpt_chars)
+        image_url = ""
+        for media_key in ("media_content", "media_thumbnail"):
+            media = entry.get(media_key)
+            if isinstance(media, list):
+                for candidate in media:
+                    if isinstance(candidate, dict) and candidate.get("url"):
+                        image_url = urljoin(link, str(candidate["url"]).strip())
+                        break
+            if image_url:
+                break
+        if not image_url:
+            for enc in entry.get("enclosures") or []:
+                if isinstance(enc, dict) and str(enc.get("type") or "").startswith("image/") and enc.get("href"):
+                    image_url = urljoin(link, str(enc["href"]).strip())
+                    break
+        if not image_url:
+            img_match = re.search(r"<img[^>]+src=[\"']([^\"']+)", raw_summary, re.IGNORECASE)
+            if img_match:
+                image_url = urljoin(link, img_match.group(1))
+        content_hash = _sha256_hex(f"{title}|{link}|{published}|{excerpt[:300]}")
+        rows.append((
+            stamp if stamp is not None else -1.0,
+            order,
+            FeedItem(
+                source_key=source_key,
+                item_id=item_id,
+                title=title,
+                url=link,
+                version=feed_title,
+                published_at=published,
+                content_hash=content_hash,
+                excerpt=excerpt,
+                category="rss",
+                image_url=image_url,
+            ),
+        ))
+    rows.sort(key=lambda row: (row[0], -row[1]), reverse=True)
+    items = [row[2] for row in rows]
+    return FetchResult(
+        items=items,
+        not_modified=False,
+        content_hash=_sha256_hex("|".join(i.content_hash for i in items)),
+        status_code=200,
+    )
+
+
+def _extract_webpage_snapshot(raw_html: str, page_url: str, css_selector: str = "") -> tuple[str, str, list[str]]:
+    """Blocking BeautifulSoup extraction for one webpage (run in a worker thread)."""
+    soup = BeautifulSoup(raw_html, "html.parser")
+    page_title = _collapse_ws(soup.title.get_text(" ", strip=True)) if soup.title else page_url
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+    selector = validate_css_selector(css_selector)
+    links: list[str] = []
+    if selector:
+        matched = soup.select(selector)
+        parts: list[str] = []
+        for el in matched:
+            parts.append(_collapse_ws(el.get_text(" ", strip=True)))
+            for a in el.find_all("a", href=True):
+                links.append(urljoin(page_url, str(a["href"])))
+        extracted = "\n".join(p for p in parts if p).strip()
+    else:
+        root = soup.find("main") or soup.find("article") or soup.body or soup
+        extracted = _collapse_ws(root.get_text(" ", strip=True))
+    return page_title, extracted, links
 
 class UpdateFetcher:
     """Reusable async HTTP fetcher supporting proxy fallback, retries, and MockTransport."""
@@ -474,13 +645,34 @@ class UpdateFetcher:
         if client is not None and not client.is_closed:
             await client.aclose()
 
+    @staticmethod
+    async def _read_limited(raw: httpx.Response, max_bytes: int = MAX_RESPONSE_BYTES) -> httpx.Response:
+        """Read a streaming response into memory with a hard byte cap."""
+        content_length = raw.headers.get("content-length")
+        if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+            raise ResponseTooLargeError(f"响应体超过上限 {max_bytes} 字节（content-length={content_length}）。")
+        buf = bytearray()
+        async for chunk in raw.aiter_bytes():
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise ResponseTooLargeError(f"响应体超过上限 {max_bytes} 字节，已中止读取。")
+        return httpx.Response(
+            status_code=raw.status_code,
+            headers=raw.headers,
+            content=bytes(buf),
+            request=raw.request,
+            extensions=raw.extensions,
+        )
+
     async def _request_get(
         self,
         url: str,
         *,
         etag: str = "",
         last_modified: str = "",
+        max_bytes: int = MAX_RESPONSE_BYTES,
     ) -> httpx.Response:
+        """GET with SSRF-safe manual redirects, retries, and a streaming size cap."""
         client = self._get_client()
         headers: dict[str, str] = {}
         if etag:
@@ -492,27 +684,33 @@ class UpdateFetcher:
         for attempt in range(1, self.request_attempts + 1):
             try:
                 current = await validate_url(url, resolver=self._resolver)
-                resp: httpx.Response | None = None
+                built: httpx.Response | None = None
+                retry_status = False
                 for _ in range(MAX_REDIRECTS + 1):
                     await validate_url(current, resolver=self._resolver)
-                    resp = await client.get(current, headers=headers, follow_redirects=False)
-                    if resp.status_code in _REDIRECT_STATUSES:
-                        loc = (resp.headers.get("location") or "").strip()
-                        if not loc:
-                            raise SSRFBlockedError("重定向响应缺少 Location。")
-                        current = await validate_url(urljoin(current, loc), resolver=self._resolver)
-                        continue
+                    async with client.stream("GET", current, headers=headers, follow_redirects=False) as raw:
+                        if raw.status_code in _REDIRECT_STATUSES:
+                            loc = (raw.headers.get("location") or "").strip()
+                            if not loc:
+                                raise SSRFBlockedError("重定向响应缺少 Location。")
+                            current = await validate_url(urljoin(current, loc), resolver=self._resolver)
+                            continue
+                        if raw.status_code >= 500 and attempt < self.request_attempts:
+                            retry_status = True
+                        else:
+                            built = await self._read_limited(raw, max_bytes)
                     break
-                else:
-                    raise SSRFBlockedError(f"重定向次数超过上限 ({MAX_REDIRECTS})。")
-                assert resp is not None
-                if resp.status_code >= 500 and attempt < self.request_attempts:
+                if retry_status:
                     await asyncio.sleep(0.5 * attempt)
                     continue
-                if resp.status_code != 304:
-                    resp.raise_for_status()
-                return resp
+                if built is None:
+                    raise SSRFBlockedError(f"重定向次数超过上限 ({MAX_REDIRECTS})。")
+                if built.status_code != 304:
+                    built.raise_for_status()
+                return built
             except SSRFBlockedError:
+                raise
+            except ResponseTooLargeError:
                 raise
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
@@ -543,7 +741,8 @@ class UpdateFetcher:
                 status_code=304,
                 final_url=str(resp.url),
             )
-        items = parse_ftc_game_html(
+        items = await asyncio.to_thread(
+            parse_ftc_game_html,
             resp.text,
             base_url=str(resp.url),
             source_key=source_key,
@@ -563,10 +762,10 @@ class UpdateFetcher:
         url: str,
         *,
         max_bytes: int = MAX_FTC_PDF_BYTES,
-        max_pages: int = 4,
+        max_pages: int = DEFAULT_FTC_PDF_MAX_PAGES,
         max_chars: int = 5000,
     ) -> str:
-        """Download a small Team Update PDF on demand and extract text excerpt."""
+        """Download a Team Update PDF (<=8 MB, <=10 pages) and extract text excerpt."""
         client = self._get_client()
         try:
             current = await validate_url(url, resolver=self._resolver)
@@ -576,28 +775,36 @@ class UpdateFetcher:
                     if resp.status_code in _REDIRECT_STATUSES:
                         loc = (resp.headers.get("location") or "").strip()
                         if not loc:
+                            logger.warning("PDF 下载重定向缺少 Location: %s", current)
                             return ""
                         current = await validate_url(urljoin(current, loc), resolver=self._resolver)
                         continue
                     resp.raise_for_status()
                     ct = (resp.headers.get("content-type") or "").lower()
-                    if "pdf" not in ct:
+                    if ct and "pdf" not in ct and "octet-stream" not in ct:
+                        logger.warning("FTC Team Update 链接不是 PDF（content-type=%s）: %s", ct, current)
                         return ""
                     cl = resp.headers.get("content-length")
                     if cl and cl.isdigit() and int(cl) > max_bytes:
+                        logger.warning("FTC PDF 超过 %d 字节上限（content-length=%s），跳过: %s", max_bytes, cl, current)
                         return ""
                     buf = bytearray()
                     async for chunk in resp.aiter_bytes():
                         buf.extend(chunk)
                         if len(buf) > max_bytes:
+                            logger.warning("FTC PDF 超过 %d 字节上限，已中止读取: %s", max_bytes, current)
                             return ""
-                return extract_pdf_excerpt(
-                    bytes(buf),
-                    max_pages=max_pages,
-                    max_chars=max_chars,
+                payload = bytes(buf)
+                if not payload.startswith(b"%PDF-"):
+                    logger.warning("FTC PDF 下载内容缺少 %%PDF- 魔数（content-type=%s），跳过: %s", ct, current)
+                    return ""
+                return await asyncio.to_thread(
+                    extract_pdf_excerpt, payload, max_pages=max_pages, max_chars=max_chars
                 )
+            logger.warning("PDF 下载重定向次数超过上限 (%d): %s", MAX_REDIRECTS, url)
             return ""
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - one bad PDF must not break the poll
+            logger.warning("FTC PDF 下载/提取失败 %s: %s", url, exc)
             return ""
 
     async def fetch_rss(
@@ -620,55 +827,26 @@ class UpdateFetcher:
                 status_code=304,
                 final_url=str(resp.url),
             )
-        parsed = feedparser.parse(resp.content)
-        feed_title = _collapse_ws(getattr(parsed.feed, "title", "") or "")
-        items: list[FeedItem] = []
-        seen_ids: set[str] = set()
-        for entry in parsed.entries:
-            title = _collapse_ws(str(entry.get("title", "") or "(无标题)"))
-            link = str(entry.get("link", "") or url).strip()
-            published = _collapse_ws(
-                str(entry.get("published") or entry.get("updated") or "")
-            )
-            raw_id = str(entry.get("id") or entry.get("guid") or link).strip()
-            if not raw_id:
-                raw_id = f"{title}|{published}"
-            item_id = f"rss:{_sha256_hex(raw_id)[:16]}"
-            if item_id in seen_ids:
-                continue
-            seen_ids.add(item_id)
-
-            raw_summary = ""
-            if entry.get("summary"):
-                raw_summary = str(entry.get("summary"))
-            elif entry.get("content"):
-                content_list = entry.get("content")
-                if isinstance(content_list, list) and content_list:
-                    raw_summary = str(content_list[0].get("value", ""))
-            excerpt = _html_to_text(raw_summary, max_chars=max_excerpt_chars)
-            content_hash = _sha256_hex(f"{title}|{link}|{published}|{excerpt[:300]}")
-            items.append(
-                FeedItem(
-                    source_key=source_key,
-                    item_id=item_id,
-                    title=title,
-                    url=link,
-                    version=feed_title,
-                    published_at=published,
-                    content_hash=content_hash,
-                    excerpt=excerpt,
-                    category="rss",
-                )
-            )
-        return FetchResult(
-            items=items,
-            not_modified=False,
-            etag=resp.headers.get("etag", ""),
-            last_modified=resp.headers.get("last-modified", ""),
-            content_hash=_sha256_hex("|".join(i.content_hash for i in items)),
-            status_code=resp.status_code,
-            final_url=str(resp.url),
+        result = await asyncio.to_thread(
+            parse_rss_feed,
+            resp.content,
+            url=str(resp.url),
+            source_key=source_key,
+            max_excerpt_chars=max_excerpt_chars,
         )
+        result.etag = resp.headers.get("etag", "")
+        result.last_modified = resp.headers.get("last-modified", "")
+        result.status_code = resp.status_code
+        result.final_url = str(resp.url)
+        return result
+
+    async def fetch_image_bytes(self, url: str, max_bytes: int = 3 * 1024 * 1024) -> bytes:
+        """SSRF-safe bounded image download used for the optional card cover."""
+        resp = await self._request_get(url, max_bytes=max_bytes)
+        content_type = (resp.headers.get("content-type") or "").lower()
+        if content_type and not content_type.startswith("image/"):
+            raise ValueError(f"封面资源不是图片（content-type={content_type}）")
+        return resp.content
 
     async def fetch_webpage(
         self,
@@ -693,25 +871,10 @@ class UpdateFetcher:
                 status_code=304,
                 final_url=str(resp.url),
             )
-        soup = BeautifulSoup(resp.text, "html.parser")
-        page_title = _collapse_ws(soup.title.get_text(" ", strip=True)) if soup.title else str(resp.url)
-        for tag in soup(["script", "style", "noscript"]):
-            tag.decompose()
-
-        selector = (css_selector or "").strip()
-        links: list[str] = []
-        if selector:
-            matched = soup.select(selector)
-            parts: list[str] = []
-            for el in matched:
-                parts.append(_collapse_ws(el.get_text(" ", strip=True)))
-                for a in el.find_all("a", href=True):
-                    links.append(urljoin(str(resp.url), str(a["href"])))
-            extracted = "\n".join(p for p in parts if p).strip()
-        else:
-            root = soup.find("main") or soup.find("article") or soup.body or soup
-            extracted = _collapse_ws(root.get_text(" ", strip=True))
-
+        selector = validate_css_selector(css_selector)
+        page_title, extracted, links = await asyncio.to_thread(
+            _extract_webpage_snapshot, resp.text, str(resp.url), selector
+        )
         fingerprint = extracted + ("\n" + "\n".join(links[:20]) if links else "")
         content_hash = _sha256_hex(fingerprint)
         new_etag = resp.headers.get("etag", "")
