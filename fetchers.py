@@ -656,9 +656,16 @@ class UpdateFetcher:
             buf.extend(chunk)
             if len(buf) > max_bytes:
                 raise ResponseTooLargeError(f"响应体超过上限 {max_bytes} 字节，已中止读取。")
+        # ``aiter_bytes`` already decoded Content-Encoding. Drop those headers so
+        # the reconstructed Response is not decoded a second time (gzip/br).
+        headers = [
+            (key, value)
+            for key, value in raw.headers.raw
+            if key.lower() not in (b"content-encoding", b"content-length")
+        ]
         return httpx.Response(
             status_code=raw.status_code,
-            headers=raw.headers,
+            headers=headers,
             content=bytes(buf),
             request=raw.request,
             extensions=raw.extensions,

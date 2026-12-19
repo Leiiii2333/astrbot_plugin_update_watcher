@@ -157,3 +157,66 @@ def build_items_text(
 
 def build_preview_card(item: FeedItem, summary: SummaryResult, *, source_name: str = "") -> dict[str, Any]:
     return build_item_card(item, summary, source_name=source_name)
+
+
+def build_rule_update_card(
+    *,
+    source_label: str,
+    old_version: str,
+    new_version: str,
+    summary_text: str,
+    counts: dict[str, Any],
+    manual_url: str = "",
+    template: str = "blue",
+    used_ai: bool = True,
+) -> dict[str, Any]:
+    """Feishu Card JSON 2.0 notification for a comparable FTC/FRC manual update."""
+    added = int(counts.get("added") or 0)
+    modified = int(counts.get("modified") or 0)
+    removed = int(counts.get("removed") or 0)
+    header: dict[str, Any] = {
+        "title": {"tag": "plain_text", "content": f"{source_label} · 规则更新"},
+        "subtitle": {"tag": "plain_text", "content": f"{old_version} → {new_version}"},
+        "template": template,
+        "text_tag_list": [
+            {"tag": "text_tag", "text": {"tag": "plain_text", "content": f"+{added} 新增"}, "color": "green"},
+            {"tag": "text_tag", "text": {"tag": "plain_text", "content": f"{modified} 修改"}, "color": "blue"},
+            {"tag": "text_tag", "text": {"tag": "plain_text", "content": f"{removed} 删除"}, "color": "red"},
+        ],
+    }
+    body = (summary_text or "").strip()[:5000]
+    if not used_ai:
+        body = "（AI 摘要暂不可用，以下为本地确定性摘要）\n" + body
+    elements: list[dict[str, Any]] = [
+        {"tag": "markdown", "content": body},
+    ]
+    if manual_url and manual_url.startswith(("http://", "https://")):
+        elements.append({"tag": "column_set", "flex_mode": "flow", "columns": [{"tag": "column", "width": "auto", "elements": [{"tag": "button", "type": "primary", "text": {"tag": "plain_text", "content": "查看新版规则"}, "behaviors": [{"type": "open_url", "default_url": manual_url}]}]}]})
+    return {
+        "schema": "2.0",
+        "config": {"update_multi": True, "width_mode": "fill"},
+        "header": header,
+        "body": {"elements": elements},
+    }
+
+
+def build_rule_update_text(
+    *,
+    source_label: str,
+    old_version: str,
+    new_version: str,
+    summary_text: str,
+    counts: dict[str, Any],
+    manual_url: str = "",
+    used_ai: bool = True,
+) -> str:
+    lines = [
+        f"【规则更新】{source_label} {old_version} → {new_version}",
+        f"新增 {counts.get('added', 0)} 条 | 修改 {counts.get('modified', 0)} 条 | 删除 {counts.get('removed', 0)} 条",
+    ]
+    if not used_ai:
+        lines.append("（AI 摘要暂不可用，以下为本地确定性摘要）")
+    lines.append(""); lines.append((summary_text or "").strip())
+    if manual_url:
+        lines.append(""); lines.append(f"新版规则：{manual_url}")
+    return "\n".join(lines)

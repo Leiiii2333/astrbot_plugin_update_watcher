@@ -69,6 +69,8 @@ def normalize_source_key(
     stype = (source_type or "").strip().lower()
     if stype == "ftc_gm":
         return "ftc_gm"
+    if stype in ("ftc_rules", "frc_rules"):
+        return stype
     norm_url = (url or "").strip().rstrip("/")
     if stype == "webpage" and css_selector.strip():
         return f"webpage:{norm_url}#sel:{css_selector.strip()}"

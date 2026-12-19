@@ -148,7 +148,7 @@ def _load_plugin():
 
 
 plugin_module = _load_plugin()
-from data.plugins.astrbot_plugin_update_watcher import cards, fetchers, summarizer  # noqa: E402
+from data.plugins.astrbot_plugin_update_watcher import cards, fetchers, rule_updates, summarizer  # noqa: E402
 from data.plugins.astrbot_plugin_update_watcher.fetchers import FeedItem, FetchResult  # noqa: E402
 
 
@@ -191,6 +191,11 @@ class FakeContext:
     def __init__(self):
         self.sent = []
         self.send_ok = True
+        self.llm_calls = []
+        self.current_model_calls = []
+        self.current_model_error = None
+        self.using_provider = None
+        self.llm_response = "- AI 摘要：规则更新"
 
     async def send_message(self, umo, chain):
         self.sent.append((umo, chain.text))
@@ -198,6 +203,21 @@ class FakeContext:
 
     def get_platform_inst(self, platform_id):
         return None
+
+    async def get_current_chat_provider_id(self, umo=None):
+        self.current_model_calls.append(umo)
+        if self.current_model_error is not None:
+            raise self.current_model_error
+        return "test/current-model"
+
+    async def get_using_provider_async(self, umo=None):
+        return self.using_provider
+
+    async def llm_generate(self, **kwargs):
+        self.llm_calls.append(kwargs)
+        if isinstance(self.llm_response, Exception):
+            raise self.llm_response
+        return types.SimpleNamespace(completion_text=self.llm_response)
 
 
 def make_item(item_id="i1", title="新规则", **extra):
@@ -238,6 +258,8 @@ class BaseWatcherTest(unittest.IsolatedAsyncioTestCase):
             "extract_ftc_pdf_text": False,
             "request_timeout_seconds": 10,
             "request_attempts": 1,
+            "ftc_rules_enabled": False,
+            "frc_rules_enabled": False,
         }
 
     async def asyncTearDown(self):
@@ -592,6 +614,292 @@ class FetcherHelpersTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("x()", page.items[0].excerpt)
         self.assertNotEqual(page.content_hash, "")
         await fetcher.close()
+
+    async def test_gzip_response_is_decoded_once(self) -> None:
+        import gzip
+        import httpx
+        body = gzip.compress(b"hello gzip manual")
+        def handler(request):
+            return httpx.Response(200, content=body, headers={"content-type": "text/html", "content-encoding": "gzip"})
+        async def resolver(host):
+            return ["93.184.216.34"]
+        fetcher = fetchers.UpdateFetcher(transport=httpx.MockTransport(handler), resolver=resolver)
+        resp = await fetcher._request_get("https://example.com/")
+        self.assertEqual(resp.text, "hello gzip manual")
+        await fetcher.close()
+
+
+RULES_V13 = """1 Introduction
+Welcome to the manual.
+R101 ROBOT must fit within an 18 in cube.
+R102 Keep it safe.
+2 Game Play
+G101 MATCH begins on time.
+G102 Stay inside the field.
+T101 Endgame starts at 30 seconds.
+A101 Judges use the Engineering Portfolio.
+"""
+
+RULES_V14 = """1 Introduction
+Welcome to the manual.
+R101 ROBOT must fit within a 20 in cube.
+R103 New inspection marker required.
+2 Game Play
+G101 MATCH begins on time.
+G102 Stay inside the field.
+T101 Endgame starts at 30 seconds.
+A101 Judges use the Engineering Portfolio.
+"""
+
+
+class FakeRuleResponse:
+    def __init__(self, status_code=200, content=b"", headers=None):
+        self.status_code = status_code
+        self.content = content
+        self.headers = headers or {}
+        self.text = content.decode("utf-8", errors="replace")
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+class FakeRuleFetcher:
+    def __init__(self):
+        self.versions = {}
+        self.calls = []
+
+    def set_rule(self, which, version, rules_text, etag=None):
+        if which == "ftc":
+            page_url = rule_updates.FTC_MANUAL_PAGE_URL
+            manual_url = "https://ftc-resources.firstinspires.org/ftc/game/manual"
+            page_html = f'<html><body><a href="/ftc/game/manual">Competition Manual - Version {version} (updated Dec 19, 2026)</a></body></html>'
+        else:
+            page_url = rule_updates.FRC_MANUAL_PAGE_URL
+            manual_url = "https://firstfrc.blob.core.windows.net/frc2027/Manual/2027GameManual.pdf"
+            page_html = f'<html><body><a href="{manual_url}">Game Manual</a><a href="https://x/blurb">Game Manual Translations</a></body></html>'
+        body = (f"Version: {version}\n" + rules_text).encode("utf-8")
+        self.versions[which] = {"page_url": page_url, "manual_url": manual_url, "page_html": page_html, "body": body, "etag": etag or f'"{which}-{version}"'}
+
+    async def _request_get(self, url, *, etag="", last_modified="", max_bytes=0):
+        self.calls.append({"url": url, "etag": etag, "max_bytes": max_bytes})
+        for version in self.versions.values():
+            if url == version["page_url"]:
+                return FakeRuleResponse(200, version["page_html"].encode("utf-8"))
+            if url == version["manual_url"]:
+                if etag and etag == version["etag"]:
+                    return FakeRuleResponse(304, b"", {"etag": etag})
+                return FakeRuleResponse(200, version["body"], {"etag": version["etag"], "last-modified": "Sat, 19 Dec 2026 00:00:00 GMT"})
+        return FakeRuleResponse(404, b"")
+
+    async def close(self):
+        return None
+
+
+class RuleUpdatesTest(BaseWatcherTest):
+    async def _build_rule_plugin(self, fetcher, config=None):
+        return await self.build(fetcher, {"ftc_rules_enabled": True, "frc_rules_enabled": False, "enable_llm_summary": True, **(config or {})})
+
+    async def _add_rule_target(self, instance, which="ftc_rules"):
+        url = rule_updates.FTC_MANUAL_PAGE_URL if which == "ftc_rules" else rule_updates.FRC_MANUAL_PAGE_URL
+        sub, _ = await instance.store.upsert_subscription(
+            umo="aiocqhttp:GroupMessage:100", source_type=which, url=url, name=f"{which}-target", summary_enabled=True,
+        )
+        return sub
+
+    async def test_first_baseline_is_silent_and_no_target_update_is_silent(self) -> None:
+        fetcher = FakeRuleFetcher()
+        fetcher.set_rule("ftc", "TU13", RULES_V13)
+        instance, _ = await self._build_rule_plugin(fetcher)
+        stats = await instance.poll_once()
+        self.assertEqual(stats["rule_baselines"], 1)
+        self.assertEqual(stats["rule_notifications_sent"], 0)
+        self.assertEqual(self.context.sent, [])
+        self.assertEqual(self.context.llm_calls, [])
+        current = instance._rule_store.get_current("ftc_rules")
+        self.assertIsNotNone(current)
+        self.assertEqual(current[0].version, "TU13")
+        self.assertIsNone(instance._rule_store.get_previous("ftc_rules"))
+        # V14 with a comparable local V13 but zero manually selected targets: keep local, send nothing.
+        fetcher.set_rule("ftc", "TU14", RULES_V14)
+        stats = await instance.poll_once()
+        self.assertEqual(stats["rule_updates_detected"], 1)
+        self.assertEqual(stats["rule_notifications_sent"], 0)
+        self.assertEqual(self.context.sent, [])
+        self.assertEqual(self.context.llm_calls, [])
+        current = instance._rule_store.get_current("ftc_rules")
+        previous = instance._rule_store.get_previous("ftc_rules")
+        self.assertEqual(current[0].version, "TU14")
+        self.assertEqual(previous[0].version, "TU13")
+        self.assertIsNone(instance._rule_store.get_pending("ftc_rules"))
+        diffs = list(instance._rule_store._dir("ftc_rules").glob("diffs/*.json"))
+        self.assertEqual(len(diffs), 1)
+
+    async def test_comparable_update_uses_current_model_and_pushes(self) -> None:
+        fetcher = FakeRuleFetcher()
+        fetcher.set_rule("ftc", "TU13", RULES_V13)
+        instance, _ = await self._build_rule_plugin(fetcher)
+        sub = await self._add_rule_target(instance)
+        await instance.poll_once()
+        self.assertEqual(self.context.llm_calls, [])
+        fetcher.set_rule("ftc", "TU14", RULES_V14)
+        stats = await instance.poll_once()
+        self.assertEqual(stats["rule_notifications_sent"], 1)
+        self.assertEqual(self.context.current_model_calls[-1], sub.umo)
+        self.assertEqual(self.context.llm_calls[-1]["chat_provider_id"], "test/current-model")
+        self.assertEqual(len(self.context.sent), 1)
+        sent_text = self.context.sent[0][1]
+        self.assertIn("【规则更新】FTC Competition Manual TU13 → TU14", sent_text)
+        self.assertIn("AI 摘要", sent_text)
+        self.assertIn("新增 1 条 | 修改 1 条 | 删除 1 条", sent_text)
+        self.assertEqual(instance._rule_store.get_current("ftc_rules")[0].version, "TU14")
+        self.assertEqual(instance._rule_store.get_previous("ftc_rules")[0].version, "TU13")
+        self.assertIsNone(instance._rule_store.get_pending("ftc_rules"))
+        history = await instance.store.list_delivery_history(10)
+        self.assertTrue(any("TU13 → TU14" in str(row.get("title")) for row in history))
+
+    async def test_model_resolution_falls_back_to_fixed_provider(self) -> None:
+        self.context.current_model_error = RuntimeError("no current provider")
+        self.context.using_provider = None
+        fetcher = FakeRuleFetcher()
+        fetcher.set_rule("ftc", "TU13", RULES_V13)
+        instance, _ = await self._build_rule_plugin(fetcher, {"summary_model_mode": "auto", "summary_provider_id": "fixed/fallback"})
+        await self._add_rule_target(instance)
+        await instance.poll_once()
+        fetcher.set_rule("ftc", "TU14", RULES_V14)
+        await instance.poll_once()
+        self.assertEqual(self.context.llm_calls[-1]["chat_provider_id"], "fixed/fallback")
+        self.assertIn("AI 摘要", self.context.sent[0][1])
+
+    async def test_failed_delivery_keeps_old_baseline_and_retries(self) -> None:
+        fetcher = FakeRuleFetcher()
+        fetcher.set_rule("ftc", "TU13", RULES_V13)
+        instance, _ = await self._build_rule_plugin(fetcher)
+        sub = await self._add_rule_target(instance)
+        await instance.poll_once()
+        fetcher.set_rule("ftc", "TU14", RULES_V14)
+        self.context.send_ok = False
+        stats = await instance.poll_once()
+        self.assertEqual(stats["failed_sends"], 1)
+        self.assertEqual(stats["rule_notifications_sent"], 0)
+        self.assertEqual(instance._rule_store.get_current("ftc_rules")[0].version, "TU13")
+        pending = instance._rule_store.get_pending("ftc_rules")
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending[0].version, "TU14")
+        self.assertEqual(pending[0].from_version, "TU13")
+        self.assertFalse(await instance.store.is_delivered_to_sub(sub.id, "rule:ftc_rules:TU13->TU14"))
+        self.context.send_ok = True
+        await instance.store.reset_delivery_state(sub.umo)
+        stats = await instance.poll_once()
+        self.assertEqual(stats["rule_notifications_sent"], 1)
+        self.assertEqual(instance._rule_store.get_current("ftc_rules")[0].version, "TU14")
+        self.assertEqual(instance._rule_store.get_previous("ftc_rules")[0].version, "TU13")
+        self.assertIsNone(instance._rule_store.get_pending("ftc_rules"))
+        self.assertTrue(await instance.store.is_delivered_to_sub(sub.id, "rule:ftc_rules:TU13->TU14"))
+        self.assertEqual(len(self.context.sent), 2)
+
+    async def test_missing_local_current_is_silent_new_baseline(self) -> None:
+        fetcher = FakeRuleFetcher()
+        fetcher.set_rule("ftc", "TU13", RULES_V13)
+        instance, _ = await self._build_rule_plugin(fetcher)
+        await self._add_rule_target(instance)
+        await instance.poll_once()
+        instance._rule_store._file("ftc_rules", "current", "txt").unlink()
+        fetcher.set_rule("ftc", "TU14", RULES_V14)
+        stats = await instance.poll_once()
+        self.assertEqual(stats["rule_notifications_sent"], 0)
+        self.assertEqual(stats["rule_baselines"], 1)
+        self.assertEqual(self.context.sent, [])
+        self.assertEqual(self.context.llm_calls, [])
+        self.assertEqual(instance._rule_store.get_current("ftc_rules")[0].version, "TU14")
+        self.assertIsNone(instance._rule_store.get_pending("ftc_rules"))
+
+    async def test_identical_text_version_bump_is_silent(self) -> None:
+        fetcher = FakeRuleFetcher()
+        fetcher.set_rule("ftc", "TU13", RULES_V13)
+        instance, _ = await self._build_rule_plugin(fetcher)
+        await self._add_rule_target(instance)
+        await instance.poll_once()
+        fetcher.set_rule("ftc", "TU14", RULES_V13)
+        stats = await instance.poll_once()
+        self.assertEqual(stats["rule_updates_detected"], 0)
+        self.assertEqual(stats["rule_notifications_sent"], 0)
+        self.assertEqual(self.context.sent, [])
+        self.assertEqual(self.context.llm_calls, [])
+        self.assertEqual(instance._rule_store.get_current("ftc_rules")[0].version, "TU14")
+        self.assertEqual(instance._rule_store.get_previous("ftc_rules")[0].version, "TU13")
+
+    async def test_disabled_source_is_not_polled(self) -> None:
+        fetcher = FakeRuleFetcher()
+        fetcher.set_rule("ftc", "TU13", RULES_V13)
+        fetcher.set_rule("frc", "TU01", RULES_V13)
+        instance, _ = await self._build_rule_plugin(fetcher, {"ftc_rules_enabled": False, "frc_rules_enabled": True})
+        stats = await instance.poll_once()
+        self.assertEqual(stats["rule_sources_checked"], 1)
+        self.assertEqual(stats["rule_baselines"], 1)
+        self.assertIsNone(instance._rule_store.get_current("ftc_rules"))
+        self.assertEqual(instance._rule_store.get_current("frc_rules")[0].version, "TU01")
+        self.assertTrue(any("season-materials" in call["url"] for call in fetcher.calls))
+        self.assertFalse(any("ftc-resources" in call["url"] for call in fetcher.calls))
+
+
+class RuleEngineTest(unittest.TestCase):
+    def test_clause_diff_detects_added_removed_modified_and_ignores_version(self) -> None:
+        diff = rule_updates.compute_rule_diff("Version: TU13\n" + RULES_V13, "Version: TU14\n" + RULES_V14)
+        self.assertTrue(diff["has_changes"])
+        self.assertEqual(diff["counts"], {"added": 1, "removed": 1, "modified": 1})
+        keys = {(c["change"], c["key"]) for c in diff["changes"]}
+        self.assertIn(("modified", "rule:R101"), keys)
+        self.assertIn(("removed", "rule:R102"), keys)
+        self.assertIn(("added", "rule:R103"), keys)
+        same = rule_updates.compute_rule_diff("Version: TU13\n" + RULES_V13, "Version: TU14\n" + RULES_V13)
+        self.assertFalse(same["has_changes"])
+
+    def test_normalization_ignores_headers_toc_and_hash_only_difference(self) -> None:
+        old = "Version: TU13\nContents\n1 Introduction ..... 5\n1 Introduction\nHello\nworld. 5 of 175\n"
+        new = "Version: TU14\nContents\n1 Introduction ..... 5\n1 Introduction\nHello\nworld. 6 of 176\n"
+        self.assertEqual(rule_updates.normalize_rule_text(old), rule_updates.normalize_rule_text(new))
+        self.assertFalse(rule_updates.compute_rule_diff(old, new)["has_changes"])
+
+    def test_manual_discovery_and_version_extraction(self) -> None:
+        ftc_html = '<a href="/ftc/game/manual">BIOBUZZ Competition Manual - Version TU14 (updated Dec 17, 2026)</a><a href="/ftc/game/cm-html">Competition Manual HTML</a><a href="x">Competition Manual - Chinese</a>'
+        url, hint = rule_updates.choose_ftc_manual(ftc_html)
+        self.assertEqual(url, "https://ftc-resources.firstinspires.org/ftc/game/manual")
+        self.assertEqual(hint, "TU14")
+        frc_html = '<a href="https://cdn/Manual/2027GameManual.pdf">Game Manual</a><a href="https://cdn/Manual/TeamUpdates/x.pdf">Team Update 3</a><a href="https://cdn/Manual/Translations/2027GameManual-CS.pdf">Simplified Chinese Game Manual</a>'
+        url2, _ = rule_updates.choose_frc_manual(frc_html)
+        self.assertEqual(url2, "https://cdn/Manual/2027GameManual.pdf")
+        self.assertEqual(rule_updates.extract_version(" \nVersion: TU14 \n2026-2027 Manual"), "TU14")
+
+    def test_version_store_roundtrip_promote_and_restart(self) -> None:
+        import tempfile
+        import shutil
+        root = PLUGIN_DIR / "tests" / f"_rule_store_tmp_{time.time_ns()}"
+        try:
+            store = rule_updates.RuleVersionStore(root)
+            m13 = rule_updates.RuleVersionMeta(source_key="ftc_rules", version="TU13", manual_url="https://x/manual", etag="e13")
+            store.save_current("ftc_rules", b"raw13", "text13", m13, keep_previous=False)
+            m14 = rule_updates.RuleVersionMeta(source_key="ftc_rules", version="TU14", manual_url="https://x/manual", etag="e14", from_version="TU13")
+            store.save_pending("ftc_rules", b"raw14", "text14", m14)
+            self.assertEqual(store.get_current("ftc_rules")[0].version, "TU13")
+            self.assertTrue(store.promote_pending("ftc_rules"))
+            restarted = rule_updates.RuleVersionStore(root)
+            self.assertEqual(restarted.get_current("ftc_rules")[0].version, "TU14")
+            self.assertEqual(restarted.get_previous("ftc_rules")[0].version, "TU13")
+            self.assertEqual(restarted.get_current("ftc_rules")[1], "text14")
+            self.assertEqual(restarted.get_previous("ftc_rules")[1], "text13")
+            self.assertIsNone(restarted.get_pending("ftc_rules"))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_rule_summary_fallback_and_prompt(self) -> None:
+        diff = rule_updates.compute_rule_diff(RULES_V13, RULES_V14)
+        prompt = rule_updates.build_rule_diff_prompt(diff, "FTC Competition Manual", "TU13", "TU14")
+        self.assertIn("旧版本：TU13", prompt)
+        self.assertIn("rule:R101", prompt)
+        fallback = rule_updates.deterministic_rule_summary(diff, "FTC Competition Manual", "TU13", "TU14")
+        self.assertIn("新增 1 条、修改 1 条、删除 1 条", fallback)
+        self.assertIn("R101", fallback)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ import { useTheme } from 'vuetify';
 import { apiGet, apiPost, onBridgeContext, waitBridgeReady } from './bridge';
 
 const theme = useTheme();
-const tab = ref('subs');
+const tab = ref('rules');
 const loading = ref(true);
 const refreshing = ref(false);
 const bridgeError = ref('');
@@ -16,6 +16,7 @@ const state = reactive({
   subscriptions: [],
   delivery_states: [],
   history: [],
+  rule_sources: [],
 });
 
 const snackbar = reactive({ show: false, color: 'success', text: '' });
@@ -25,8 +26,8 @@ function notify(text, color = 'success') {
   snackbar.show = true;
 }
 
-const sourceLabels = { ftc_gm: 'FTC 规则/Team Updates', rss: 'RSS / Atom', webpage: '网页变更' };
-const sourceColors = { ftc_gm: 'orange', rss: 'indigo', webpage: 'green' };
+const sourceLabels = { ftc_rules: 'FTC 规则版本更新', frc_rules: 'FRC 规则版本更新', ftc_gm: 'FTC 旧版汇总（兼容）', rss: 'RSS / Atom', webpage: '网页变更' };
+const sourceColors = { ftc_rules: 'green', frc_rules: 'orange', ftc_gm: 'orange', rss: 'indigo', webpage: 'green' };
 const cardColors = { blue: '#3370ff', orange: '#ff8800', indigo: '#5b5fc7', green: '#00a870', red: '#f54a45', turquoise: '#00b8a9', wathet: '#5bc0de', violet: '#7c4dff', grey: '#8f959e' };
 
 const activeSubs = computed(() => state.subscriptions.filter((s) => s.enabled).length);
@@ -41,6 +42,7 @@ async function loadState() {
     state.subscriptions = data.subscriptions || [];
     state.delivery_states = data.delivery_states || [];
     state.history = data.history || [];
+    state.rule_sources = data.rule_sources || [];
     bridgeError.value = '';
   } catch (error) {
     bridgeError.value = error?.message || String(error);
@@ -58,13 +60,13 @@ function fmtTs(ts) {
 
 const editDialog = reactive({
   open: false, isNew: true, saving: false,
-  form: { id: null, source_type: 'rss', url: '', name: '', css_selector: '', umo: '', summary_enabled: true, enabled: true },
+  form: { id: null, source_type: 'ftc_rules', url: '', name: '', css_selector: '', umo: '', summary_enabled: true, enabled: true },
 });
 
 function openNew() {
   Object.assign(editDialog, {
     open: true, isNew: true,
-    form: { id: null, source_type: 'rss', url: '', name: '', css_selector: '', umo: '', summary_enabled: true, enabled: true },
+    form: { id: null, source_type: 'ftc_rules', url: '', name: '', css_selector: '', umo: '', summary_enabled: true, enabled: true },
   });
 }
 function openEdit(sub) {
@@ -77,7 +79,7 @@ function openEdit(sub) {
   });
 }
 function onTypeChange() {
-  if (editDialog.form.source_type === 'ftc_gm') {
+  if (['ftc_gm', 'ftc_rules', 'frc_rules'].includes(editDialog.form.source_type)) {
     editDialog.form.url = '';
     editDialog.form.css_selector = '';
   } else if (editDialog.form.source_type === 'rss') {
@@ -86,7 +88,7 @@ function onTypeChange() {
 }
 async function saveSubscription() {
   const f = editDialog.form;
-  if (f.source_type !== 'ftc_gm' && !/^https?:\/\//i.test(f.url || '')) {
+  if (!['ftc_gm', 'ftc_rules', 'frc_rules'].includes(f.source_type) && !/^https?:\/\//i.test(f.url || '')) {
     notify('请填写 http(s) 开头的 URL', 'error');
     return;
   }
@@ -97,7 +99,7 @@ async function saveSubscription() {
   editDialog.saving = true;
   try {
     const payload = {
-      id: f.id, source_type: f.source_type, url: f.url || '', name: f.name || '',
+      id: f.id, source_type: f.source_type, url: ['ftc_rules', 'frc_rules'].includes(f.source_type) ? '' : (f.url || ''), name: f.name || '',
       css_selector: f.source_type === 'webpage' ? (f.css_selector || '') : '',
       umo: f.umo || '', summary_enabled: !!f.summary_enabled, enabled: !!f.enabled,
     };
@@ -179,6 +181,21 @@ function buttonColumns(el) {
   return (el?.columns || []).flatMap((c) => (c.elements || []).filter((e) => e.tag === 'button'));
 }
 
+const ruleDiff = reactive({ open: false, loading: false, title: '', markdown: '', found: false, message: '' });
+async function openRuleDiff(rs) {
+  ruleDiff.open = true; ruleDiff.loading = true; ruleDiff.title = rs.label; ruleDiff.markdown = ''; ruleDiff.found = false; ruleDiff.message = '';
+  try {
+    const res = await apiGet('rule_diff', { source_key: rs.key });
+    ruleDiff.found = !!res.found;
+    ruleDiff.markdown = res.markdown || '';
+    ruleDiff.message = res.found ? '' : '还没有可查看的规则差异报告（首次基线和无差异更新不会生成通知）。';
+  } catch (error) {
+    ruleDiff.message = error?.message || String(error);
+  } finally {
+    ruleDiff.loading = false;
+  }
+}
+
 async function resetSub(sub) {
   try {
     const res = await apiPost('reset', { id: sub.id });
@@ -239,7 +256,7 @@ onBeforeUnmount(() => offContext());
         <div class="d-flex flex-wrap align-center ga-3 mb-4">
           <div>
             <div class="text-h5 font-weight-bold">更新监控控制台</div>
-            <div class="text-caption text-medium-emphasis">FTC 规则手册 / Team Updates · RSS/Atom · 网页变更；飞书 Card 2.0 摘要推送</div>
+            <div class="text-caption text-medium-emphasis">FTC / FRC 官方规则版本对比与 AI 摘要推送 · 附带 RSS / 网页订阅</div>
           </div>
           <v-spacer />
           <v-chip color="primary" variant="tonal" size="small">订阅 {{ state.subscriptions.length }} · 启用 {{ activeSubs }}</v-chip>
@@ -252,11 +269,37 @@ onBeforeUnmount(() => offContext());
         <v-progress-linear v-if="loading" indeterminate color="primary" class="mb-4" />
 
         <v-tabs v-model="tab" color="primary" class="mb-3">
+          <v-tab value="rules"><v-icon start>mdi-book-open-page-variant</v-icon>规则更新</v-tab>
           <v-tab value="subs"><v-icon start>mdi-rss</v-icon>订阅管理</v-tab>
           <v-tab value="health"><v-icon start>mdi-heart-pulse</v-icon>投递状态与历史</v-tab>
         </v-tabs>
 
         <v-window v-model="tab">
+          <v-window-item value="rules">
+            <v-alert type="info" variant="tonal" class="mb-4" text="FTC / FRC 开关在 AstrBot 插件设置中控制；首次拉到的当前版本完全静默，只有新旧版本可对比且出现规则差异时才会用 AI 生成摘要并推送给下方手动选择的目标。" />
+            <v-row dense>
+              <v-col v-for="rs in state.rule_sources" :key="rs.key" cols="12" md="6">
+                <v-card>
+                  <v-card-text>
+                    <div class="d-flex align-center ga-2 mb-2">
+                      <div class="text-h6">{{ rs.label }}</div>
+                      <v-chip size="x-small" :color="rs.enabled ? 'success' : 'grey'" variant="tonal">{{ rs.enabled ? '已在设置中启用' : '已在设置中关闭' }}</v-chip>
+                      <v-spacer />
+                      <v-btn size="small" variant="tonal" prepend-icon="mdi-file-compare" @click="openRuleDiff(rs)">最近差异</v-btn>
+                    </div>
+                    <div class="d-flex flex-wrap ga-2 mb-2">
+                      <v-chip size="small" variant="tonal" color="primary">当前版：{{ rs.current_version || '尚无（首次拉取将静默建立基线）' }}</v-chip>
+                      <v-chip size="small" variant="tonal">上一版：{{ rs.previous_version || '无' }}</v-chip>
+                      <v-chip v-if="rs.pending_version" size="small" variant="tonal" color="warning">待投递：{{ rs.pending_from_version }} → {{ rs.pending_version }}</v-chip>
+                    </div>
+                    <div class="text-caption text-medium-emphasis">上次检查：{{ fmtTs(rs.last_checked_at) }} · 目标为空时只更新本地版本、不发送消息</div>
+                    <div v-if="rs.last_error" class="text-caption text-error mt-1">{{ rs.last_error }}</div>
+                  </v-card-text>
+                </v-card>
+              </v-col>
+            </v-row>
+          </v-window-item>
+
           <v-window-item value="subs">
             <v-card>
               <v-table density="comfortable" hover>
@@ -346,10 +389,12 @@ onBeforeUnmount(() => offContext());
       <v-dialog v-model="editDialog.open" max-width="680">
         <v-card :title="editDialog.isNew ? '新增订阅' : `编辑订阅 #${editDialog.form.id}`">
           <v-card-text>
-            <v-select v-model="editDialog.form.source_type" :items="[{title:'FTC 规则手册 / Team Updates', value:'ftc_gm'}, {title:'RSS / Atom', value:'rss'}, {title:'网页变更', value:'webpage'}]" item-title="title" item-value="value" label="订阅类型" :disabled="!editDialog.isNew" @update:model-value="onTypeChange" />
+            <v-select v-model="editDialog.form.source_type" :items="[{title:'FTC 规则版本更新（Competition Manual）', value:'ftc_rules'}, {title:'FRC 规则版本更新（Game Manual）', value:'frc_rules'}, {title:'RSS / Atom', value:'rss'}, {title:'网页变更', value:'webpage'}, {title:'FTC 旧版汇总（兼容）', value:'ftc_gm'}]" item-title="title" item-value="value" label="订阅类型" :disabled="!editDialog.isNew" @update:model-value="onTypeChange" />
             <v-text-field v-model="editDialog.form.name" label="名称（可选）" placeholder="例如：FTC 官方更新 / 学校公告" />
-            <v-text-field v-if="editDialog.form.source_type !== 'ftc_gm'" v-model="editDialog.form.url" label="URL" placeholder="https://example.com/feed.xml" />
-            <v-text-field v-else model-value="https://ftc-resources.firstinspires.org/ftc/game" label="URL（FTC 固定入口）" disabled />
+            <v-text-field v-if="!['ftc_gm', 'ftc_rules', 'frc_rules'].includes(editDialog.form.source_type)" v-model="editDialog.form.url" label="URL" placeholder="https://example.com/feed.xml" />
+            <v-alert v-else-if="editDialog.form.source_type === 'ftc_rules'" type="info" variant="tonal" density="compact" text="FTC Competition Manual 官方入口由插件自动发现，无需填写 URL。" />
+            <v-alert v-else-if="editDialog.form.source_type === 'frc_rules'" type="info" variant="tonal" density="compact" text="FRC Game Manual 官方赛季材料入口由插件自动发现，无需填写 URL。" />
+            <v-alert v-else type="info" variant="tonal" density="compact" text="FTC 旧版汇总（规则手册 + Team Updates），保留兼容旧订阅。" />
             <v-text-field v-if="editDialog.form.source_type === 'webpage'" v-model="editDialog.form.css_selector" label="CSS 选择器（可选）" placeholder=".news-list 或 #content" />
             <v-text-field v-if="editDialog.isNew" v-model="editDialog.form.umo" label="目标 UMO" placeholder="例如 aiocqhttp:GroupMessage:123456 或 RobotLab:FriendMessage:ou_xxx" />
             <div v-else class="text-caption text-medium-emphasis mb-2">目标（只读）：{{ editDialog.form.umo || '' }}</div>
@@ -370,6 +415,17 @@ onBeforeUnmount(() => offContext());
         <v-card title="删除订阅">
           <v-card-text>确定删除订阅 <strong>#{{ deleteDialog.sub?.id }} {{ deleteDialog.sub?.name }}</strong>？其去重投递记录会一并删除。</v-card-text>
           <v-card-actions><v-spacer /><v-btn variant="text" @click="deleteDialog.open = false">取消</v-btn><v-btn color="error" :loading="deleteDialog.deleting" @click="confirmDelete">删除</v-btn></v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <v-dialog v-model="ruleDiff.open" max-width="860">
+        <v-card :title="`最近一次规则差异 · ${ruleDiff.title}`">
+          <v-card-text>
+            <v-progress-linear v-if="ruleDiff.loading" indeterminate color="primary" class="mb-3" />
+            <v-alert v-else-if="!ruleDiff.found" type="info" variant="tonal" :text="ruleDiff.message || '还没有可查看的规则差异报告'" />
+            <pre v-else class="preview-pre">{{ ruleDiff.markdown }}</pre>
+          </v-card-text>
+          <v-card-actions><v-spacer /><v-btn variant="text" @click="ruleDiff.open = false">关闭</v-btn></v-card-actions>
         </v-card>
       </v-dialog>
 

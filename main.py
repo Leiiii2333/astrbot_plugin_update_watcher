@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import shlex
 import time
 import uuid
 from contextlib import suppress
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -20,7 +22,7 @@ from astrbot.api.web import error_response, json_response, request
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-from .cards import build_digest_card, build_item_card, build_items_text, build_preview_card
+from .cards import build_digest_card, build_item_card, build_items_text, build_preview_card, build_rule_update_card, build_rule_update_text
 from .fetchers import (
     FTC_GAME_URL,
     FeedItem,
@@ -31,6 +33,24 @@ from .fetchers import (
 )
 from .store import Subscription, WatcherStore
 from .summarizer import SummaryResult, summarize_item_structured
+from .rule_updates import (
+    FRC_MANUAL_PAGE_URL,
+    FRC_RULES_KEY,
+    FTC_MANUAL_PAGE_URL,
+    FTC_RULES_KEY,
+    RULE_SOURCE_SPECS,
+    RULE_SOURCE_KEYS,
+    RuleSourceSpec,
+    RuleVersionMeta,
+    RuleVersionStore,
+    compute_rule_diff,
+    discover_manual,
+    extract_document_text,
+    extract_version,
+    normalize_rule_text,
+    render_diff_markdown,
+    summarize_rule_diff,
+)
 
 PLUGIN_NAME = "astrbot_plugin_update_watcher"
 INITIAL_POLL_DELAY_SECONDS = 12
@@ -122,6 +142,7 @@ class UpdateWatcherPlugin(Star):
         self._data_dir = Path(data_dir) if data_dir is not None else self._resolve_data_dir()
         db_path = self._data_dir / "plugin_data" / PLUGIN_NAME / "watcher.db"
         self.store = store if store is not None else WatcherStore(db_path)
+        self._rule_store = RuleVersionStore(self._data_dir / "plugin_data" / PLUGIN_NAME / "rule_versions")
         self._fetcher = fetcher
         self._poll_task: asyncio.Task[None] | None = None
         self._poll_lock = asyncio.Lock()
@@ -171,10 +192,14 @@ class UpdateWatcherPlugin(Star):
             umo = str(entry.get("umo", "") or "").strip()
             stype = str(entry.get("source_type", "") or "").strip().lower()
             url = str(entry.get("url", "") or "").strip()
-            if not umo or stype not in ("ftc_gm", "rss", "webpage"):
+            if not umo or stype not in ("ftc_gm", "ftc_rules", "frc_rules", "rss", "webpage"):
                 continue
             if stype == "ftc_gm" and not url:
                 url = FTC_GAME_URL
+            if stype == FTC_RULES_KEY and not url:
+                url = FTC_MANUAL_PAGE_URL
+            if stype == FRC_RULES_KEY and not url:
+                url = FRC_MANUAL_PAGE_URL
             if stype != "ftc_gm" and not url.startswith(("http://", "https://")):
                 continue
             try:
@@ -360,6 +385,281 @@ class UpdateWatcherPlugin(Star):
                 item.excerpt = pdf_text
         return item
 
+    # ---- FTC/FRC Rule Version Updates ----
+
+    def _rule_enabled(self, key: str) -> bool:
+        cfg_key = "ftc_rules_enabled" if key == FTC_RULES_KEY else "frc_rules_enabled"
+        value = self.config.get(cfg_key, True)
+        if isinstance(value, bool):
+            return value
+        return str(value or "").strip().lower() not in ("0", "false", "off", "no", "")
+
+    def _rule_status(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for spec in RULE_SOURCE_SPECS.values():
+            current = self._rule_store.get_current(spec.key)
+            previous = self._rule_store.get_previous(spec.key)
+            pending = self._rule_store.get_pending(spec.key)
+            state = self._rule_store.get_state(spec.key)
+            rows.append({
+                "key": spec.key,
+                "label": spec.label,
+                "enabled": self._rule_enabled(spec.key),
+                "page_url": spec.page_url,
+                "current_version": current[0].version if current else "",
+                "current_updated_at": current[0].fetched_at if current else 0,
+                "previous_version": previous[0].version if previous else "",
+                "pending_version": pending[0].version if pending else "",
+                "pending_from_version": pending[0].from_version if pending else "",
+                "pending_counts": pending[0].counts if pending else {},
+                "last_checked_at": state.get("last_checked_at"),
+                "last_error": state.get("last_error", ""),
+            })
+        return rows
+
+    async def _fetch_rule_candidate(self, spec: RuleSourceSpec, current_meta: RuleVersionMeta | None, *, use_conditional: bool) -> dict[str, Any]:
+        fetcher = self._get_fetcher()
+        page_resp = await fetcher._request_get(spec.page_url, max_bytes=4 * 1024 * 1024)
+        page_resp.raise_for_status()
+        manual_url, hint = await asyncio.to_thread(discover_manual, spec, page_resp.text)
+        etag = current_meta.etag if (use_conditional and current_meta and current_meta.manual_url == manual_url) else ""
+        lm = current_meta.last_modified if (use_conditional and current_meta and current_meta.manual_url == manual_url) else ""
+        resp = await fetcher._request_get(manual_url, etag=etag, last_modified=lm, max_bytes=12 * 1024 * 1024)
+        if resp.status_code == 304:
+            return {
+                "not_modified": True, "status_code": 304, "manual_url": manual_url,
+                "etag": resp.headers.get("etag", etag), "last_modified": resp.headers.get("last-modified", lm),
+            }
+        resp.raise_for_status()
+        raw = resp.content
+        sha = hashlib.sha256(raw).hexdigest()
+        if use_conditional and current_meta and current_meta.sha256 == sha:
+            return {
+                "not_modified": True, "status_code": resp.status_code, "manual_url": manual_url,
+                "etag": resp.headers.get("etag", ""), "last_modified": resp.headers.get("last-modified", ""),
+            }
+        text = await asyncio.to_thread(extract_document_text, raw)
+        normalized = normalize_rule_text(text)
+        version = extract_version(text, hint=hint, raw_sha=sha)
+        first_lines = [line.strip() for line in normalized.splitlines()[:6] if line.strip()]
+        title = first_lines[0][:160] if first_lines else spec.label
+        meta = RuleVersionMeta(
+            source_key=spec.key,
+            version=version,
+            manual_url=manual_url,
+            etag=resp.headers.get("etag", ""),
+            last_modified=resp.headers.get("last-modified", ""),
+            sha256=sha,
+            normalized_sha256=hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+            fetched_at=time.time(),
+            source_page_url=spec.page_url,
+            title=title,
+        )
+        return {"not_modified": False, "status_code": resp.status_code, "raw": raw, "normalized": normalized, "meta": meta}
+
+    async def _resolve_rule_provider_id(self, umo: str = "") -> str:
+        """Follow the core-selected chat model for this target; fixed config is fallback."""
+        mode = str(self.config.get("summary_model_mode", "auto") or "auto").strip().lower()
+        if mode != "fixed":
+            getter = getattr(self.context, "get_current_chat_provider_id", None)
+            if callable(getter):
+                try:
+                    pid = await getter(umo or None)
+                    if pid:
+                        return str(pid)
+                except TypeError:
+                    try:
+                        pid = await getter(umo)
+                        if pid:
+                            return str(pid)
+                    except Exception as exc:  # noqa: BLE001 - fall back to core default
+                        logger.debug("[%s] 无法按目标解析当前对话模型：%s", PLUGIN_NAME, exc)
+                except Exception as exc:  # noqa: BLE001 - fall back to core default
+                    logger.debug("[%s] 无法按目标解析当前对话模型：%s", PLUGIN_NAME, exc)
+            using = getattr(self.context, "get_using_provider_async", None)
+            if callable(using):
+                try:
+                    prov = await using(umo or None)
+                    meta_obj = prov.meta() if callable(getattr(prov, "meta", None)) else None
+                    pid = getattr(meta_obj, "id", "") if meta_obj is not None else ""
+                    if pid:
+                        return str(pid)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("[%s] 无法解析默认 chat provider：%s", PLUGIN_NAME, exc)
+        return str(self.config.get("summary_provider_id", "") or "").strip()
+
+    async def _send_rule_bundle(self, sub: Subscription, spec: RuleSourceSpec, pending_meta: RuleVersionMeta, summary_text: str, used_ai: bool) -> bool:
+        lark_info = self._lark_target(sub.umo)
+        if lark_info is not None:
+            template = "green" if spec.key == FTC_RULES_KEY else "orange"
+            card = build_rule_update_card(
+                source_label=spec.label,
+                old_version=pending_meta.from_version or "?",
+                new_version=pending_meta.version,
+                summary_text=summary_text,
+                counts=pending_meta.counts or {},
+                manual_url=pending_meta.manual_url,
+                template=template,
+                used_ai=used_ai,
+            )
+            if await self._send_lark_card(lark_info, sub.umo, card):
+                return True
+        text = build_rule_update_text(
+            source_label=spec.label,
+            old_version=pending_meta.from_version or "?",
+            new_version=pending_meta.version,
+            summary_text=summary_text,
+            counts=pending_meta.counts or {},
+            manual_url=pending_meta.manual_url,
+            used_ai=used_ai,
+        )
+        return await self._send_text(sub.umo, text)
+
+    async def _deliver_rule_pending(self, spec: RuleSourceSpec, store: RuleVersionStore, stats: dict[str, Any]) -> bool:
+        pending = store.get_pending(spec.key)
+        if pending is None:
+            return True
+        pending_meta, _pending_text = pending
+        targets = [
+            s for s in await self.store.list_subscriptions(enabled_only=True)
+            if s.source_type == spec.key or s.source_key == spec.key
+        ]
+        if not targets:
+            return True
+        try:
+            diff = json.loads(Path(pending_meta.diff_json).read_text(encoding="utf-8")) if pending_meta.diff_json else {"counts": pending_meta.counts, "changes": []}
+            if not isinstance(diff, dict):
+                diff = {"counts": pending_meta.counts, "changes": []}
+        except (OSError, ValueError):
+            diff = {"counts": pending_meta.counts, "changes": []}
+        item_id = f"rule:{spec.key}:{pending_meta.from_version}->{pending_meta.version}"
+        max_failures = _safe_int(self.config.get("max_failures_before_trip", 5), 5, minimum=1, maximum=20)
+        all_complete = True
+        for sub in targets:
+            if await self.store.is_delivered_to_sub(sub.id, item_id):
+                continue
+            can_send, reason = await self.store.can_deliver(sub.umo)
+            if not can_send:
+                stats["rule_deferred"] = stats.get("rule_deferred", 0) + 1
+                logger.debug("[%s] 规则更新跳过投递 %s（%s）", PLUGIN_NAME, _mask_target(sub.umo), reason)
+                all_complete = False
+                continue
+            provider_id = await self._resolve_rule_provider_id(sub.umo) if bool(self.config.get("enable_llm_summary", True)) else ""
+            try:
+                summary_text, used_ai = await summarize_rule_diff(
+                    self.context, diff,
+                    source_label=spec.label,
+                    old_version=pending_meta.from_version or "?",
+                    new_version=pending_meta.version,
+                    provider_id=provider_id,
+                )
+                sent = await self._send_rule_bundle(sub, spec, pending_meta, summary_text, used_ai)
+                if not sent:
+                    raise RuntimeError("send returned False")
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                outcome = await self.store.record_delivery_failure(sub.umo, err_msg, max_failures=max_failures)
+                stats["failed_sends"] += 1
+                stats["errors"].append(f"send:{_mask_target(sub.umo)}: {err_msg}")
+                await self.store.update_sub_checked(sub.id, err_msg)
+                if outcome.should_send_warning:
+                    await self._notify_admin_breaker(sub.umo, outcome.consecutive_failures, err_msg)
+                all_complete = False
+                continue
+            await self.store.record_delivery_success(sub.umo)
+            await self.store.record_seen_item(
+                source_key=spec.key, item_id=item_id,
+                title=f"{spec.label} {pending_meta.from_version} → {pending_meta.version}",
+                url=pending_meta.manual_url or spec.page_url, version=pending_meta.version,
+                published_at="", content_hash=pending_meta.sha256, excerpt=(summary_text or "")[:1000],
+            )
+            await self.store.mark_delivered(sub.id, item_id)
+            stats["sent_items"] += 1
+            stats["rule_notifications_sent"] += 1
+        return all_complete
+
+    async def _poll_rule_sources(self, stats: dict[str, Any], *, source_key: str | None = None, force_fetch: bool = False) -> None:
+        for spec in RULE_SOURCE_SPECS.values():
+            if source_key and source_key != spec.key:
+                continue
+            if not self._rule_enabled(spec.key):
+                continue
+            stats["rule_sources_checked"] += 1
+            store = self._rule_store
+            pending = store.get_pending(spec.key)
+            if pending is not None:
+                if await self._deliver_rule_pending(spec, store, stats):
+                    store.promote_pending(spec.key)
+                else:
+                    store.save_state(spec.key, last_checked_at=time.time(), last_error="规则更新通知尚未投递完成")
+                    continue
+            current = store.get_current(spec.key)
+            current_meta = current[0] if current is not None else None
+            try:
+                candidate = await self._fetch_rule_candidate(spec, current_meta, use_conditional=not force_fetch)
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                stats["errors"].append(f"rule:{spec.key}: {err_msg}")
+                logger.warning("[%s] %s 规则抓取失败：%s", PLUGIN_NAME, spec.label, err_msg)
+                store.save_state(spec.key, last_checked_at=time.time(), last_error=err_msg[:500])
+                continue
+            if candidate.get("not_modified"):
+                store.save_state(spec.key, last_checked_at=time.time(), last_status=candidate.get("status_code"), last_error="")
+                continue
+            meta: RuleVersionMeta = candidate["meta"]
+            raw: bytes = candidate["raw"]
+            normalized: str = candidate["normalized"]
+            if current is None:
+                # First-ever baseline is completely silent (no notification, no diff).
+                store.save_current(spec.key, raw, normalized, meta, keep_previous=False)
+                store.save_state(spec.key, last_checked_at=time.time(), last_status=candidate.get("status_code"), last_error="")
+                stats["rule_baselines"] += 1
+                logger.info("[%s] 已静默建立 %s 规则基线：%s", PLUGIN_NAME, spec.label, meta.version)
+                continue
+            old_meta, old_normalized = current
+            if meta.version == old_meta.version and meta.sha256 == old_meta.sha256:
+                store.save_state(spec.key, last_checked_at=time.time(), last_status=candidate.get("status_code"), last_error="")
+                continue
+            try:
+                diff = await asyncio.to_thread(compute_rule_diff, old_normalized, normalized)
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                stats["errors"].append(f"rule:{spec.key}: {err_msg}")
+                logger.warning("[%s] %s 规则差异计算失败，保留旧基线：%s", PLUGIN_NAME, spec.label, err_msg)
+                store.save_state(spec.key, last_checked_at=time.time(), last_status=candidate.get("status_code"), last_error=err_msg[:500])
+                continue
+            if not diff.get("has_changes"):
+                # Comparable versions but no textual rule change: update baseline silently.
+                store.save_current(spec.key, raw, normalized, meta, keep_previous=True)
+                store.save_state(spec.key, last_checked_at=time.time(), last_status=candidate.get("status_code"), last_error="")
+                logger.info("[%s] %s %s→%s 无规则文本差异，已静默更新本地版本。", PLUGIN_NAME, spec.label, old_meta.version, meta.version)
+                continue
+            report = render_diff_markdown(diff, source_label=spec.label, old_version=old_meta.version, new_version=meta.version)
+            diff_paths = store.save_diff(spec.key, old_meta.version, meta.version, diff, report)
+            stats["rule_updates_detected"] += 1
+            targets = [
+                s for s in await self.store.list_subscriptions(enabled_only=True)
+                if s.source_type == spec.key or s.source_key == spec.key
+            ]
+            if not targets:
+                # No manually selected targets yet: keep everything local and silent.
+                store.save_current(spec.key, raw, normalized, meta, keep_previous=True)
+                store.save_state(spec.key, last_checked_at=time.time(), last_status=candidate.get("status_code"), last_error="")
+                logger.info("[%s] %s %s→%s 已生成差异报告，但暂无推送目标，未发送通知。", PLUGIN_NAME, spec.label, old_meta.version, meta.version)
+                continue
+            pending_meta = replace(
+                meta,
+                from_version=old_meta.version,
+                diff_json=diff_paths["json"],
+                diff_markdown=diff_paths["markdown"],
+                counts=diff.get("counts") or {},
+            )
+            store.save_pending(spec.key, raw, normalized, pending_meta)
+            store.save_state(spec.key, last_checked_at=time.time(), last_status=candidate.get("status_code"), last_error="")
+            if await self._deliver_rule_pending(spec, store, stats):
+                store.promote_pending(spec.key)
+            logger.info("[%s] %s 新版本 %s→%s 检测到 %d 条规则差异。", PLUGIN_NAME, spec.label, old_meta.version, meta.version, int(diff.get("total") or 0))
+
     @staticmethod
     def _serialize_items(items: list[FeedItem]) -> list[dict[str, Any]]:
         return [
@@ -536,6 +836,8 @@ class UpdateWatcherPlugin(Star):
             subs = await self.store.list_subscriptions(umo=umo, enabled_only=True)
             if source_key:
                 subs = [s for s in subs if s.source_key == source_key]
+            # Rule-version subscriptions are delivered by the rule poller below.
+            subs = [s for s in subs if s.source_type not in RULE_SOURCE_KEYS]
 
             seed_first = (
                 bool(self.config.get("seed_on_first_run", True))
@@ -558,6 +860,11 @@ class UpdateWatcherPlugin(Star):
                 "deferred_items": 0,
                 "failed_sends": 0,
                 "skipped_breaker": 0,
+                "rule_sources_checked": 0,
+                "rule_baselines": 0,
+                "rule_updates_detected": 0,
+                "rule_notifications_sent": 0,
+                "rule_deferred": 0,
                 "errors": [],
                 "latest_by_source": {},
             }
@@ -735,6 +1042,7 @@ class UpdateWatcherPlugin(Star):
                     state.last_status = result.status_code
                     await self.store.save_source_state(state)
 
+            await self._poll_rule_sources(stats, source_key=source_key, force_fetch=force_fetch)
             return stats
 
     # ---- Management Console Web API ----
@@ -778,6 +1086,7 @@ class UpdateWatcherPlugin(Star):
             (f"/{PLUGIN_NAME}/trigger", self.api_trigger, ["POST"], "手动触发检查"),
             (f"/{PLUGIN_NAME}/reset", self.api_reset, ["POST"], "复位投递熔断"),
             (f"/{PLUGIN_NAME}/history", self.api_history, ["GET"], "投递历史"),
+            (f"/{PLUGIN_NAME}/rule_diff", self.api_rule_diff, ["GET"], "最近一次规则差异报告"),
         ]
         for route, handler, methods, desc in routes:
             try:
@@ -799,8 +1108,12 @@ class UpdateWatcherPlugin(Star):
                 "seed_on_first_run": bool(self.config.get("seed_on_first_run", True)),
                 "enable_llm_summary": bool(self.config.get("enable_llm_summary", True)),
                 "summary_provider_id": str(self.config.get("summary_provider_id", "") or ""),
+                "summary_model_mode": str(self.config.get("summary_model_mode", "auto") or "auto"),
+                "ftc_rules_enabled": self._rule_enabled(FTC_RULES_KEY),
+                "frc_rules_enabled": self._rule_enabled(FRC_RULES_KEY),
                 "max_items_per_poll_per_sub": _safe_int(self.config.get("max_items_per_poll_per_sub", 5), 5, minimum=1, maximum=20),
             },
+            "rule_sources": self._rule_status(),
             "subscriptions": [self._public_subscription(s) for s in subs],
             "delivery_states": [
                 {**{k: v for k, v in state.items() if k != "target_key"}, "target_masked": _mask_target(str(state.get("target_key") or ""))}
@@ -820,11 +1133,19 @@ class UpdateWatcherPlugin(Star):
         if not isinstance(payload, dict):
             return error_response("请求体必须是 JSON 对象", status_code=400)
         source_type = str(payload.get("source_type") or "").strip().lower()
-        if source_type not in ("ftc_gm", "rss", "webpage"):
-            return error_response("source_type 必须是 ftc_gm / rss / webpage", status_code=400)
+        if source_type not in ("ftc_gm", "ftc_rules", "frc_rules", "rss", "webpage"):
+            return error_response("source_type 必须是 ftc_rules / frc_rules / rss / webpage（ftc_gm 兼容旧数据）", status_code=400)
         url = str(payload.get("url") or "").strip()
         if source_type == "ftc_gm" and not url:
             url = FTC_GAME_URL
+        if source_type == FTC_RULES_KEY:
+            url = FTC_MANUAL_PAGE_URL
+            if not str(payload.get("name") or "").strip():
+                payload = {**payload, "name": RULE_SOURCE_SPECS[FTC_RULES_KEY].label}
+        if source_type == FRC_RULES_KEY:
+            url = FRC_MANUAL_PAGE_URL
+            if not str(payload.get("name") or "").strip():
+                payload = {**payload, "name": RULE_SOURCE_SPECS[FRC_RULES_KEY].label}
         if source_type != "ftc_gm" and not url.startswith(("http://", "https://")):
             return error_response("请提供以 http:// 或 https:// 开头的有效 URL", status_code=400)
         try:
@@ -977,22 +1298,39 @@ class UpdateWatcherPlugin(Star):
             for row in rows
         ]})
 
+    async def api_rule_diff(self):
+        key = str(request.query.get("source_key", FTC_RULES_KEY) or FTC_RULES_KEY).strip()
+        if key not in RULE_SOURCE_KEYS:
+            return error_response("source_key 必须是 ftc_rules 或 frc_rules", status_code=400)
+        latest = self._rule_store.get_latest_diff_markdown(key)
+        if latest is None:
+            return json_response({"ok": True, "found": False, "markdown": "", "filename": ""})
+        return json_response({"ok": True, "found": True, **latest})
+
     # ---- Chat Commands ----
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("watch_add", alias={"sub_update"})
     async def cmd_watch_add(self, event: AstrMessageEvent):
-        """添加更新监控订阅：/watch_add <ftc_gm|rss|webpage> [url] [名称] [--selector=CSS]"""
+        """添加更新监控订阅：/watch_add <ftc_rules|frc_rules|rss|webpage|ftc_gm> [url] [名称] [--selector=CSS]"""
         stype, url, name, selector = _parse_add_args(event.get_message_str())
-        if stype not in ("ftc_gm", "rss", "webpage"):
+        if stype not in ("ftc_gm", "ftc_rules", "frc_rules", "rss", "webpage"):
             yield event.plain_result(
-                "用法：/watch_add <ftc_gm|rss|webpage> [url] [名称] [--selector=CSS]\n"
+                "用法：/watch_add <ftc_rules|frc_rules|rss|webpage|ftc_gm> [url] [名称] [--selector=CSS]\n"
                 "示例：\n"
+                "  /watch_add ftc_rules\n"
+                "  /watch_add frc_rules\n"
                 "  /watch_add ftc_gm\n"
                 "  /watch_add rss https://example.com/feed.xml 示例RSS\n"
                 "  /watch_add webpage https://example.com/news 公告页 --selector=.news-list"
             )
             return
+        if stype == FTC_RULES_KEY:
+            url = FTC_MANUAL_PAGE_URL
+            name = name or RULE_SOURCE_SPECS[FTC_RULES_KEY].label
+        elif stype == FRC_RULES_KEY:
+            url = FRC_MANUAL_PAGE_URL
+            name = name or RULE_SOURCE_SPECS[FRC_RULES_KEY].label
         if stype != "ftc_gm" and not url.startswith(("http://", "https://")):
             yield event.plain_result("请提供以 http:// 或 https:// 开头的有效 URL。")
             return
