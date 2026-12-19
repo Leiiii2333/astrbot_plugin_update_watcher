@@ -371,7 +371,11 @@ class WatcherStore:
         clean_sel = css_selector.strip()
         source_key = normalize_source_key(stype, clean_url, clean_sel)
         clean_name = name.strip() or source_key
-        baseline_seeded = existing.baseline_seeded if source_key == existing.source_key else False
+        baseline_seeded = (
+            True
+            if stype in ("ftc_rules", "frc_rules")
+            else (existing.baseline_seeded if source_key == existing.source_key else False)
+        )
         try:
             await conn.execute(
                 """

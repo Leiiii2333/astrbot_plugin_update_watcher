@@ -1159,9 +1159,15 @@ class UpdateWatcherPlugin(Star):
         enabled = bool(payload.get("enabled", True))
         sub_id = payload.get("id")
         if sub_id not in (None, ""):
+            if isinstance(sub_id, bool):
+                return error_response("订阅 id 无效", status_code=400)
+            try:
+                parsed_id = int(sub_id)
+            except (TypeError, ValueError):
+                return error_response("订阅 id 无效", status_code=400)
             try:
                 sub = await self.store.update_subscription_by_id(
-                    int(sub_id), source_type=source_type, url=url, name=name,
+                    parsed_id, source_type=source_type, url=url, name=name,
                     css_selector=selector, summary_enabled=summary_enabled, enabled=enabled,
                 )
             except Exception as exc:  # noqa: BLE001 - e.g. UNIQUE(umo, source_key)
@@ -1246,22 +1252,22 @@ class UpdateWatcherPlugin(Star):
             payload = {}
         umo: str | None = None
         skey: str | None = None
+        if not self._initialized:
+            await self.initialize()
         if payload.get("id") not in (None, ""):
+            raw_id = payload["id"]
+            if isinstance(raw_id, bool):
+                return error_response("订阅 id 无效", status_code=400)
             try:
-                sub = await self.store.get_subscription(int(payload["id"])) if self._initialized else None
+                sub_id = int(raw_id)
             except (TypeError, ValueError):
                 return error_response("订阅 id 无效", status_code=400)
-            if not self._initialized:
-                await self.store.initialize()
-                self._initialized = True
-                sub = await self.store.get_subscription(int(payload["id"]))
+            sub = await self.store.get_subscription(sub_id)
             if sub is None:
                 return error_response("订阅不存在", status_code=404)
             umo, skey = sub.umo, sub.source_key
         elif payload.get("umo"):
             umo = str(payload["umo"]).strip()
-        if not self._initialized:
-            await self.initialize()
         stats = await self.poll_once(umo=umo, source_key=skey, force_fetch=True)
         return json_response({"ok": True, "stats": self._public_stats(stats)})
 
