@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -68,6 +69,8 @@ def normalize_source_key(
     stype = (source_type or "").strip().lower()
     if stype == "ftc_gm":
         return "ftc_gm"
+    if stype in ("ftc_rules", "frc_rules"):
+        return stype
     norm_url = (url or "").strip().rstrip("/")
     if stype == "webpage" and css_selector.strip():
         return f"webpage:{norm_url}#sel:{css_selector.strip()}"
@@ -154,6 +157,12 @@ class WatcherStore:
                 last_error TEXT NOT NULL DEFAULT '',
                 last_failure_at REAL,
                 last_success_at REAL,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS source_snapshots (
+                source_key TEXT PRIMARY KEY,
+                items_json TEXT NOT NULL DEFAULT '[]',
                 updated_at REAL NOT NULL
             );
             """
@@ -252,7 +261,7 @@ class WatcherStore:
             INSERT INTO subscriptions (
                 umo, source_key, source_type, url, name, css_selector,
                 summary_enabled, enabled, baseline_seeded, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 umo,
@@ -263,6 +272,7 @@ class WatcherStore:
                 clean_sel,
                 int(bool(summary_enabled)),
                 int(bool(enabled)),
+                1 if stype in ("ftc_rules", "frc_rules") else 0,
                 now,
                 now,
             ),
@@ -331,6 +341,140 @@ class WatcherStore:
         await conn.execute("DELETE FROM subscriptions WHERE id = ?", (target.id,))
         await conn.commit()
         return target
+
+    async def get_subscription(self, sub_id: int) -> Subscription | None:
+        """Return one subscription by id."""
+        conn = self._require_conn()
+        cur = await conn.execute("SELECT * FROM subscriptions WHERE id = ?", (int(sub_id),))
+        row = await cur.fetchone()
+        return self._row_to_sub(row) if row is not None else None
+
+    async def update_subscription_by_id(
+        self,
+        sub_id: int,
+        *,
+        source_type: str,
+        url: str,
+        name: str = "",
+        css_selector: str = "",
+        summary_enabled: bool = True,
+        enabled: bool = True,
+    ) -> Subscription | None:
+        """Update an existing subscription, keeping its id/umo and delivery progress."""
+        conn = self._require_conn()
+        existing = await self.get_subscription(sub_id)
+        if existing is None:
+            return None
+        now = time.time()
+        stype = source_type.strip().lower()
+        clean_url = url.strip()
+        clean_sel = css_selector.strip()
+        source_key = normalize_source_key(stype, clean_url, clean_sel)
+        clean_name = name.strip() or source_key
+        baseline_seeded = (
+            True
+            if stype in ("ftc_rules", "frc_rules")
+            else (existing.baseline_seeded if source_key == existing.source_key else False)
+        )
+        try:
+            await conn.execute(
+                """
+                UPDATE subscriptions
+                SET source_key = ?, source_type = ?, url = ?, name = ?, css_selector = ?,
+                    baseline_seeded = ?, summary_enabled = ?, enabled = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    source_key, stype, clean_url, clean_name, clean_sel,
+                    int(bool(baseline_seeded)), int(bool(summary_enabled)), int(bool(enabled)), now, int(sub_id),
+                ),
+            )
+            await conn.commit()
+        except Exception:
+            # UNIQUE(umo, source_key) conflict: leave existing row untouched.
+            await conn.rollback()
+            raise
+        return await self.get_subscription(sub_id)
+
+    async def delete_subscription_by_id(self, sub_id: int) -> Subscription | None:
+        """Delete a subscription by id (used by the management console)."""
+        conn = self._require_conn()
+        target = await self.get_subscription(sub_id)
+        if target is None:
+            return None
+        await conn.execute("DELETE FROM subscriptions WHERE id = ?", (target.id,))
+        await conn.commit()
+        return target
+
+    async def set_summary_enabled_by_id(self, sub_id: int, enabled: bool) -> bool:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "UPDATE subscriptions SET summary_enabled = ?, updated_at = ? WHERE id = ?",
+            (int(bool(enabled)), time.time(), int(sub_id)),
+        )
+        await conn.commit()
+        return (cur.rowcount or 0) > 0
+
+    async def set_enabled_by_id(self, sub_id: int, enabled: bool) -> bool:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "UPDATE subscriptions SET enabled = ?, updated_at = ? WHERE id = ?",
+            (int(bool(enabled)), time.time(), int(sub_id)),
+        )
+        await conn.commit()
+        return (cur.rowcount or 0) > 0
+
+    async def save_source_snapshot(self, source_key: str, items: list[dict[str, Any]]) -> None:
+        """Persist the latest normalized item list so a later 304 can still deliver pending items."""
+        conn = self._require_conn()
+        payload = json.dumps(items, ensure_ascii=False)
+        await conn.execute(
+            """
+            INSERT INTO source_snapshots (source_key, items_json, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(source_key) DO UPDATE SET items_json = excluded.items_json, updated_at = excluded.updated_at
+            """,
+            (source_key, payload, time.time()),
+        )
+        await conn.commit()
+
+    async def get_source_snapshot(self, source_key: str) -> list[dict[str, Any]]:
+        """Return the latest normalized items saved for a source (empty when unknown)."""
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "SELECT items_json FROM source_snapshots WHERE source_key = ?", (source_key,)
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return []
+        try:
+            data = json.loads(str(row["items_json"] or "[]"))
+        except (TypeError, ValueError):
+            return []
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+    async def list_delivery_states(self) -> list[dict[str, Any]]:
+        """Return all per-target circuit breaker rows for the management console."""
+        conn = self._require_conn()
+        cur = await conn.execute("SELECT * FROM delivery_state ORDER BY updated_at DESC")
+        return [dict(row) for row in await cur.fetchall()]
+
+    async def list_delivery_history(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Return recent delivered items joined with subscription/item metadata."""
+        conn = self._require_conn()
+        rows = await (await conn.execute(
+            """
+            SELECT d.delivered_at AS delivered_at, d.sub_id AS sub_id, d.item_id AS item_id,
+                   s.umo AS umo, s.name AS sub_name, s.source_type AS source_type,
+                   s.source_key AS source_key, i.title AS title, i.url AS url,
+                   i.version AS version, i.published_at AS published_at
+            FROM sub_delivered d
+            JOIN subscriptions s ON s.id = d.sub_id
+            LEFT JOIN seen_items i ON i.source_key = s.source_key AND i.item_id = d.item_id
+            ORDER BY d.delivered_at DESC LIMIT ?
+            """,
+            (max(1, min(int(limit), 200)),),
+        )).fetchall()
+        return [dict(row) for row in rows]
 
     async def set_summary_enabled(self, umo: str, enabled: bool) -> int:
         """Set ``summary_enabled`` for all subscriptions in a UMO. Returns updated count."""

@@ -1,0 +1,474 @@
+<script setup>
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { useTheme } from 'vuetify';
+import { apiGet, apiPost, onBridgeContext, waitBridgeReady } from './bridge';
+
+const theme = useTheme();
+const tab = ref('rules');
+const loading = ref(true);
+const refreshing = ref(false);
+const bridgeError = ref('');
+let offContext = () => {};
+
+const state = reactive({
+  plugin: 'astrbot_plugin_update_watcher',
+  configured: {},
+  subscriptions: [],
+  delivery_states: [],
+  history: [],
+  rule_sources: [],
+});
+
+const snackbar = reactive({ show: false, color: 'success', text: '' });
+function notify(text, color = 'success') {
+  snackbar.text = text;
+  snackbar.color = color;
+  snackbar.show = true;
+}
+
+const sourceLabels = { ftc_rules: 'FTC 规则版本更新', frc_rules: 'FRC 规则版本更新', ftc_gm: 'FTC 旧版汇总（兼容）', rss: 'RSS / Atom', webpage: '网页变更' };
+const sourceColors = { ftc_rules: 'green', frc_rules: 'orange', ftc_gm: 'orange', rss: 'indigo', webpage: 'green' };
+const cardColors = { blue: '#3370ff', orange: '#ff8800', indigo: '#5b5fc7', green: '#00a870', red: '#f54a45', turquoise: '#00b8a9', wathet: '#5bc0de', violet: '#7c4dff', grey: '#8f959e' };
+
+const activeSubs = computed(() => state.subscriptions.filter((s) => s.enabled).length);
+const trippedCount = computed(() => state.delivery_states.filter((d) => d.tripped).length);
+
+async function loadState() {
+  refreshing.value = true;
+  try {
+    const data = await apiGet('state');
+    state.plugin = data.plugin || state.plugin;
+    state.configured = data.configured || {};
+    state.subscriptions = data.subscriptions || [];
+    state.delivery_states = data.delivery_states || [];
+    state.history = data.history || [];
+    state.rule_sources = data.rule_sources || [];
+    bridgeError.value = '';
+  } catch (error) {
+    bridgeError.value = error?.message || String(error);
+  } finally {
+    loading.value = false;
+    refreshing.value = false;
+  }
+}
+
+function fmtTs(ts) {
+  if (!ts) return '从未';
+  const d = new Date(Number(ts) * 1000);
+  return Number.isNaN(d.getTime()) ? '未知' : d.toLocaleString('zh-CN', { hour12: false });
+}
+
+const editDialog = reactive({
+  open: false, isNew: true, saving: false,
+  form: { id: null, source_type: 'ftc_rules', url: '', name: '', css_selector: '', umo: '', summary_enabled: true, enabled: true },
+});
+
+function openNew() {
+  Object.assign(editDialog, {
+    open: true, isNew: true,
+    form: { id: null, source_type: 'ftc_rules', url: '', name: '', css_selector: '', umo: '', summary_enabled: true, enabled: true },
+  });
+}
+function openEdit(sub) {
+  Object.assign(editDialog, {
+    open: true, isNew: false,
+    form: {
+      id: sub.id, source_type: sub.source_type, url: sub.url, name: sub.name || '',
+      css_selector: sub.css_selector || '', umo: '', summary_enabled: !!sub.summary_enabled, enabled: !!sub.enabled,
+    },
+  });
+}
+function onTypeChange() {
+  if (['ftc_gm', 'ftc_rules', 'frc_rules'].includes(editDialog.form.source_type)) {
+    editDialog.form.url = '';
+    editDialog.form.css_selector = '';
+  } else if (editDialog.form.source_type === 'rss') {
+    editDialog.form.css_selector = '';
+  }
+}
+async function saveSubscription() {
+  const f = editDialog.form;
+  if (!['ftc_gm', 'ftc_rules', 'frc_rules'].includes(f.source_type) && !/^https?:\/\//i.test(f.url || '')) {
+    notify('请填写 http(s) 开头的 URL', 'error');
+    return;
+  }
+  if (editDialog.isNew && (!f.umo || f.umo.split(':').length < 3)) {
+    notify('UMO 格式应类似 aiocqhttp:GroupMessage:123456', 'error');
+    return;
+  }
+  editDialog.saving = true;
+  try {
+    const payload = {
+      id: f.id, source_type: f.source_type, url: ['ftc_rules', 'frc_rules'].includes(f.source_type) ? '' : (f.url || ''), name: f.name || '',
+      css_selector: f.source_type === 'webpage' ? (f.css_selector || '') : '',
+      umo: f.umo || '', summary_enabled: !!f.summary_enabled, enabled: !!f.enabled,
+    };
+    await apiPost('subscriptions/save', payload);
+    editDialog.open = false;
+    notify(editDialog.isNew ? '已新增订阅' : '已保存订阅');
+    await loadState();
+  } catch (error) {
+    notify(error?.message || String(error), 'error');
+  } finally {
+    editDialog.saving = false;
+  }
+}
+
+const deleteDialog = reactive({ open: false, sub: null, deleting: false });
+function askDelete(sub) { deleteDialog.sub = sub; deleteDialog.open = true; }
+async function confirmDelete() {
+  if (!deleteDialog.sub) return;
+  deleteDialog.deleting = true;
+  try {
+    await apiPost('subscriptions/delete', { id: deleteDialog.sub.id });
+    deleteDialog.open = false;
+    notify(`已删除订阅 #${deleteDialog.sub.id}`);
+    await loadState();
+  } catch (error) {
+    notify(error?.message || String(error), 'error');
+  } finally {
+    deleteDialog.deleting = false;
+  }
+}
+
+async function toggleField(sub, field) {
+  const value = !sub[field];
+  try {
+    await apiPost('subscriptions/toggle', { id: sub.id, field, value });
+    sub[field] = value;
+    notify(`${field === 'enabled' ? '启停状态' : '摘要开关'}已更新`);
+  } catch (error) {
+    notify(error?.message || String(error), 'error');
+  }
+}
+
+const busyId = ref(null);
+async function triggerSub(sub) {
+  busyId.value = sub.id;
+  try {
+    const res = await apiPost('trigger', { id: sub.id });
+    const st = res.stats || {};
+    notify(`检查完成：新推送 ${st.sent_items || 0} 条，顺延 ${st.deferred_items || 0} 条，失败 ${st.failed_sends || 0} 条`, (st.errors && st.errors.length) ? 'warning' : 'success');
+    await loadState();
+  } catch (error) {
+    notify(error?.message || String(error), 'error');
+  } finally {
+    busyId.value = null;
+  }
+}
+
+const preview = reactive({ open: false, loading: false, subName: '', text: '', card: null, empty: false, message: '' });
+async function openPreview(sub) {
+  preview.open = true; preview.loading = true; preview.card = null; preview.text = ''; preview.empty = false; preview.message = '';
+  preview.subName = sub.name || sub.source_key;
+  try {
+    const res = await apiPost('preview', { id: sub.id });
+    preview.card = res.card || null;
+    preview.text = res.text || '';
+    preview.empty = !!res.empty;
+    preview.message = res.message || '';
+  } catch (error) {
+    preview.message = error?.message || String(error);
+    preview.empty = true;
+  } finally {
+    preview.loading = false;
+  }
+}
+const previewElements = computed(() => preview.card?.body?.elements || []);
+const previewTemplate = computed(() => preview.card?.header?.template || 'blue');
+const previewColor = computed(() => cardColors[previewTemplate.value] || cardColors.blue);
+function buttonColumns(el) {
+  return (el?.columns || []).flatMap((c) => (c.elements || []).filter((e) => e.tag === 'button'));
+}
+
+const ruleDiff = reactive({ open: false, loading: false, title: '', markdown: '', found: false, message: '' });
+async function openRuleDiff(rs) {
+  ruleDiff.open = true; ruleDiff.loading = true; ruleDiff.title = rs.label; ruleDiff.markdown = ''; ruleDiff.found = false; ruleDiff.message = '';
+  try {
+    const res = await apiGet('rule_diff', { source_key: rs.key });
+    ruleDiff.found = !!res.found;
+    ruleDiff.markdown = res.markdown || '';
+    ruleDiff.message = res.found ? '' : '还没有可查看的规则差异报告（首次基线和无差异更新不会生成通知）。';
+  } catch (error) {
+    ruleDiff.message = error?.message || String(error);
+  } finally {
+    ruleDiff.loading = false;
+  }
+}
+
+async function resetSub(sub) {
+  try {
+    const res = await apiPost('reset', { id: sub.id });
+    notify(`已复位该目标熔断状态（清理 ${res.reset || 0} 条）`);
+    await loadState();
+  } catch (error) {
+    notify(error?.message || String(error), 'error');
+  }
+}
+async function resetAll() {
+  try {
+    const res = await apiPost('reset', { all: true });
+    notify(`已复位全部熔断状态（清理 ${res.reset || 0} 条）`);
+    await loadState();
+  } catch (error) {
+    notify(error?.message || String(error), 'error');
+  }
+}
+
+function syncThemeFromContext(ctx) {
+  const isDark = typeof ctx?.isDark === 'boolean' ? ctx.isDark : document.documentElement.getAttribute('data-theme') === 'dark';
+  const targetName = isDark ? 'astrbotDark' : 'astrbotLight';
+  theme.global.name.value = targetName;
+  const target = theme.themes.value[targetName];
+  if (!target) return;
+  const style = getComputedStyle(document.documentElement);
+  const readVar = (name) => style.getPropertyValue(`--astrbot-color-${name}`).trim();
+  const c = ctx?.themeColors || {};
+  const primary = c.primary || readVar('primary');
+  const secondary = c.secondary || readVar('secondary');
+  const background = c.background || readVar('background');
+  const surface = c.surface || readVar('surface');
+  const error = c.error || readVar('error');
+  if (primary) target.colors.primary = primary;
+  if (secondary) target.colors.secondary = secondary;
+  if (background) target.colors.background = background;
+  if (surface) target.colors.surface = surface;
+  if (error) target.colors.error = error;
+}
+
+onMounted(async () => {
+  offContext = onBridgeContext(syncThemeFromContext);
+  try {
+    const ctx = await waitBridgeReady();
+    if (ctx) syncThemeFromContext(ctx);
+  } catch {
+    // bridge context is optional
+  }
+  await loadState();
+});
+onBeforeUnmount(() => offContext());
+</script>
+
+<template>
+  <v-app>
+    <v-main>
+      <v-container fluid class="pa-4 pa-md-6" style="max-width: 1440px">
+        <div class="d-flex flex-wrap align-center ga-3 mb-4">
+          <div>
+            <div class="text-h5 font-weight-bold">更新监控控制台</div>
+            <div class="text-caption text-medium-emphasis">FTC / FRC 官方规则版本对比与 AI 摘要推送 · 附带 RSS / 网页订阅</div>
+          </div>
+          <v-spacer />
+          <v-chip color="primary" variant="tonal" size="small">订阅 {{ state.subscriptions.length }} · 启用 {{ activeSubs }}</v-chip>
+          <v-chip v-if="trippedCount" color="error" variant="tonal" size="small">熔断 {{ trippedCount }}</v-chip>
+          <v-btn variant="tonal" prepend-icon="mdi-refresh" :loading="refreshing" @click="loadState">刷新</v-btn>
+          <v-btn color="primary" prepend-icon="mdi-plus" @click="openNew">新增订阅</v-btn>
+        </div>
+
+        <v-alert v-if="bridgeError" type="error" variant="tonal" class="mb-4" :text="bridgeError" />
+        <v-progress-linear v-if="loading" indeterminate color="primary" class="mb-4" />
+
+        <v-tabs v-model="tab" color="primary" class="mb-3">
+          <v-tab value="rules"><v-icon start>mdi-book-open-page-variant</v-icon>规则更新</v-tab>
+          <v-tab value="subs"><v-icon start>mdi-rss</v-icon>订阅管理</v-tab>
+          <v-tab value="health"><v-icon start>mdi-heart-pulse</v-icon>投递状态与历史</v-tab>
+        </v-tabs>
+
+        <v-window v-model="tab">
+          <v-window-item value="rules">
+            <v-alert type="info" variant="tonal" class="mb-4" text="FTC / FRC 开关在 AstrBot 插件设置中控制；首次拉到的当前版本完全静默，只有新旧版本可对比且出现规则差异时才会用 AI 生成摘要并推送给下方手动选择的目标。" />
+            <v-row dense>
+              <v-col v-for="rs in state.rule_sources" :key="rs.key" cols="12" md="6">
+                <v-card>
+                  <v-card-text>
+                    <div class="d-flex align-center ga-2 mb-2">
+                      <div class="text-h6">{{ rs.label }}</div>
+                      <v-chip size="x-small" :color="rs.enabled ? 'success' : 'grey'" variant="tonal">{{ rs.enabled ? '已在设置中启用' : '已在设置中关闭' }}</v-chip>
+                      <v-spacer />
+                      <v-btn size="small" variant="tonal" prepend-icon="mdi-file-compare" @click="openRuleDiff(rs)">最近差异</v-btn>
+                    </div>
+                    <div class="d-flex flex-wrap ga-2 mb-2">
+                      <v-chip size="small" variant="tonal" color="primary">当前版：{{ rs.current_version || '尚无（首次拉取将静默建立基线）' }}</v-chip>
+                      <v-chip size="small" variant="tonal">上一版：{{ rs.previous_version || '无' }}</v-chip>
+                      <v-chip v-if="rs.pending_version" size="small" variant="tonal" color="warning">待投递：{{ rs.pending_from_version }} → {{ rs.pending_version }}</v-chip>
+                    </div>
+                    <div class="text-caption text-medium-emphasis">上次检查：{{ fmtTs(rs.last_checked_at) }} · 目标为空时只更新本地版本、不发送消息</div>
+                    <div v-if="rs.last_error" class="text-caption text-error mt-1">{{ rs.last_error }}</div>
+                  </v-card-text>
+                </v-card>
+              </v-col>
+            </v-row>
+          </v-window-item>
+
+          <v-window-item value="subs">
+            <v-card>
+              <v-table density="comfortable" hover>
+                <thead>
+                  <tr>
+                    <th style="width: 56px">#</th>
+                    <th>名称 / 来源</th>
+                    <th>目标（脱敏）</th>
+                    <th>启用</th>
+                    <th>LLM 摘要</th>
+                    <th>状态</th>
+                    <th style="min-width: 250px">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-if="!state.subscriptions.length">
+                    <td colspan="7" class="text-center text-medium-emphasis py-8">还没有订阅，点击右上角「新增订阅」。</td>
+                  </tr>
+                  <tr v-for="sub in state.subscriptions" :key="sub.id">
+                    <td>{{ sub.id }}</td>
+                    <td style="min-width: 220px">
+                      <div class="font-weight-medium">{{ sub.name || sub.source_key }}</div>
+                      <v-chip size="x-small" :color="sourceColors[sub.source_type] || 'grey'" variant="tonal">{{ sourceLabels[sub.source_type] || sub.source_type }}</v-chip>
+                      <div class="text-caption text-medium-emphasis text-truncate" style="max-width: 360px" :title="sub.url">{{ sub.url }}</div>
+                      <div v-if="sub.css_selector" class="text-caption">选择器：<code>{{ sub.css_selector }}</code></div>
+                    </td>
+                    <td class="text-caption">{{ sub.umo_masked }}</td>
+                    <td><v-switch :model-value="sub.enabled" color="primary" density="compact" hide-details @update:model-value="toggleField(sub, 'enabled')" /></td>
+                    <td><v-switch :model-value="sub.summary_enabled" color="primary" density="compact" hide-details @update:model-value="toggleField(sub, 'summary_enabled')" /></td>
+                    <td style="min-width: 170px">
+                      <v-chip size="x-small" :color="sub.baseline_seeded ? 'success' : 'warning'" variant="tonal">{{ sub.baseline_seeded ? '已建基线' : '待建基线' }}</v-chip>
+                      <div class="text-caption mt-1">上次：{{ fmtTs(sub.last_checked_at) }}</div>
+                      <div v-if="sub.last_error" class="text-caption text-error text-truncate" style="max-width: 220px" :title="sub.last_error">{{ sub.last_error }}</div>
+                    </td>
+                    <td>
+                      <v-btn size="small" variant="text" icon="mdi-pencil" title="编辑" @click="openEdit(sub)" />
+                      <v-btn size="small" variant="text" icon="mdi-eye-outline" title="预览飞书卡片" @click="openPreview(sub)" />
+                      <v-btn size="small" variant="text" icon="mdi-play" title="立即检查并推送" :loading="busyId === sub.id" @click="triggerSub(sub)" />
+                      <v-btn size="small" variant="text" icon="mdi-lock-reset" title="复位该目标熔断/退避" @click="resetSub(sub)" />
+                      <v-btn size="small" variant="text" color="error" icon="mdi-delete-outline" title="删除" @click="askDelete(sub)" />
+                    </td>
+                  </tr>
+                </tbody>
+              </v-table>
+            </v-card>
+          </v-window-item>
+
+          <v-window-item value="health">
+            <v-card class="mb-4">
+              <v-card-title class="d-flex align-center">投递熔断 / 退避状态<v-spacer /><v-btn size="small" variant="tonal" color="warning" @click="resetAll">全部复位</v-btn></v-card-title>
+              <v-card-text>
+                <div v-if="!state.delivery_states.length" class="text-medium-emphasis">暂无失败记录，所有目标投递正常。</div>
+                <v-row v-else dense>
+                  <v-col v-for="ds in state.delivery_states" :key="ds.target_masked" cols="12" md="6">
+                    <v-card variant="tonal" :color="ds.tripped ? 'error' : (ds.backoff_until * 1000 > Date.now() ? 'warning' : 'success')">
+                      <v-card-text>
+                        <div class="font-weight-medium">{{ ds.target_masked }}</div>
+                        <div class="text-caption">连续失败 {{ ds.consecutive_failures }} 次 · {{ ds.tripped ? '已熔断' : (ds.backoff_until * 1000 > Date.now() ? `退避至 ${fmtTs(ds.backoff_until)}` : '正常') }}</div>
+                        <div v-if="ds.last_error" class="text-caption mt-1">{{ ds.last_error }}</div>
+                      </v-card-text>
+                    </v-card>
+                  </v-col>
+                </v-row>
+              </v-card-text>
+            </v-card>
+
+            <v-card>
+              <v-card-title>最近投递历史</v-card-title>
+              <v-table density="compact">
+                <thead><tr><th>投递时间</th><th>订阅</th><th>来源</th><th>标题</th><th>链接</th></tr></thead>
+                <tbody>
+                  <tr v-if="!state.history.length"><td colspan="5" class="text-center text-medium-emphasis py-6">暂无投递记录。</td></tr>
+                  <tr v-for="(row, idx) in state.history" :key="idx">
+                    <td class="text-no-wrap">{{ fmtTs(row.delivered_at) }}</td>
+                    <td>{{ row.sub_name }}<div class="text-caption text-medium-emphasis">{{ row.umo_masked }}</div></td>
+                    <td><v-chip size="x-small" variant="tonal" :color="sourceColors[row.source_type] || 'grey'">{{ sourceLabels[row.source_type] || row.source_type }}</v-chip></td>
+                    <td>{{ row.title || row.item_id }}</td>
+                    <td><a v-if="row.url" :href="row.url" target="_blank" rel="noopener noreferrer">打开</a></td>
+                  </tr>
+                </tbody>
+              </v-table>
+            </v-card>
+          </v-window-item>
+        </v-window>
+      </v-container>
+
+      <v-dialog v-model="editDialog.open" max-width="680">
+        <v-card :title="editDialog.isNew ? '新增订阅' : `编辑订阅 #${editDialog.form.id}`">
+          <v-card-text>
+            <v-select v-model="editDialog.form.source_type" :items="[{title:'FTC 规则版本更新（Competition Manual）', value:'ftc_rules'}, {title:'FRC 规则版本更新（Game Manual）', value:'frc_rules'}, {title:'RSS / Atom', value:'rss'}, {title:'网页变更', value:'webpage'}, {title:'FTC 旧版汇总（兼容）', value:'ftc_gm'}]" item-title="title" item-value="value" label="订阅类型" :disabled="!editDialog.isNew" @update:model-value="onTypeChange" />
+            <v-text-field v-model="editDialog.form.name" label="名称（可选）" placeholder="例如：FTC 官方更新 / 学校公告" />
+            <v-text-field v-if="!['ftc_gm', 'ftc_rules', 'frc_rules'].includes(editDialog.form.source_type)" v-model="editDialog.form.url" label="URL" placeholder="https://example.com/feed.xml" />
+            <v-alert v-else-if="editDialog.form.source_type === 'ftc_rules'" type="info" variant="tonal" density="compact" text="FTC Competition Manual 官方入口由插件自动发现，无需填写 URL。" />
+            <v-alert v-else-if="editDialog.form.source_type === 'frc_rules'" type="info" variant="tonal" density="compact" text="FRC Game Manual 官方赛季材料入口由插件自动发现，无需填写 URL。" />
+            <v-alert v-else type="info" variant="tonal" density="compact" text="FTC 旧版汇总（规则手册 + Team Updates），保留兼容旧订阅。" />
+            <v-text-field v-if="editDialog.form.source_type === 'webpage'" v-model="editDialog.form.css_selector" label="CSS 选择器（可选）" placeholder=".news-list 或 #content" />
+            <v-text-field v-if="editDialog.isNew" v-model="editDialog.form.umo" label="目标 UMO" placeholder="例如 aiocqhttp:GroupMessage:123456 或 RobotLab:FriendMessage:ou_xxx" />
+            <div v-else class="text-caption text-medium-emphasis mb-2">目标（只读）：{{ editDialog.form.umo || '' }}</div>
+            <div class="d-flex ga-6">
+              <v-switch v-model="editDialog.form.enabled" label="启用" color="primary" hide-details />
+              <v-switch v-model="editDialog.form.summary_enabled" label="使用 LLM 摘要" color="primary" hide-details />
+            </div>
+          </v-card-text>
+          <v-card-actions>
+            <v-spacer />
+            <v-btn variant="text" @click="editDialog.open = false">取消</v-btn>
+            <v-btn color="primary" :loading="editDialog.saving" @click="saveSubscription">保存</v-btn>
+          </v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <v-dialog v-model="deleteDialog.open" max-width="440">
+        <v-card title="删除订阅">
+          <v-card-text>确定删除订阅 <strong>#{{ deleteDialog.sub?.id }} {{ deleteDialog.sub?.name }}</strong>？其去重投递记录会一并删除。</v-card-text>
+          <v-card-actions><v-spacer /><v-btn variant="text" @click="deleteDialog.open = false">取消</v-btn><v-btn color="error" :loading="deleteDialog.deleting" @click="confirmDelete">删除</v-btn></v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <v-dialog v-model="ruleDiff.open" max-width="860">
+        <v-card :title="`最近一次规则差异 · ${ruleDiff.title}`">
+          <v-card-text>
+            <v-progress-linear v-if="ruleDiff.loading" indeterminate color="primary" class="mb-3" />
+            <v-alert v-else-if="!ruleDiff.found" type="info" variant="tonal" :text="ruleDiff.message || '还没有可查看的规则差异报告'" />
+            <pre v-else class="preview-pre">{{ ruleDiff.markdown }}</pre>
+          </v-card-text>
+          <v-card-actions><v-spacer /><v-btn variant="text" @click="ruleDiff.open = false">关闭</v-btn></v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <v-dialog v-model="preview.open" max-width="780">
+        <v-card :title="`飞书卡片预览 · ${preview.subName}`">
+          <v-card-text>
+            <v-progress-linear v-if="preview.loading" indeterminate color="primary" class="mb-4" />
+            <v-alert v-else-if="preview.empty" type="info" variant="tonal" :text="preview.message || '暂无可预览条目'" />
+            <template v-else-if="preview.card">
+              <div class="rounded-lg overflow-hidden" style="border: 1px solid rgba(128,128,128,.35)">
+                <div :style="{ background: previewColor }" class="pa-3 text-white">
+                  <div class="font-weight-bold">{{ preview.card.header?.title?.content }}</div>
+                  <div v-if="preview.card.header?.subtitle?.content" class="text-caption mt-1">{{ preview.card.header.subtitle.content }}</div>
+                  <div v-if="preview.card.header?.text_tag_list?.length" class="mt-2">
+                    <v-chip v-for="tag in preview.card.header.text_tag_list" :key="tag.text?.content" size="x-small" variant="flat" color="white" class="text-primary">{{ tag.text?.content }}</v-chip>
+                  </div>
+                </div>
+                <div class="pa-4">
+                  <template v-for="(el, idx) in previewElements" :key="idx">
+                    <div v-if="el.tag === 'img'" class="text-caption text-medium-emphasis mb-2">🖼 封面图（img_key: {{ el.img_key }}）</div>
+                    <div v-else-if="el.tag === 'markdown'" class="preview-markdown mb-3">{{ el.content }}</div>
+                    <div v-else-if="el.tag === 'column_set'" class="d-flex flex-wrap ga-2 mb-2">
+                      <v-btn v-for="(btn, bidx) in buttonColumns(el)" :key="bidx" size="small" color="primary" variant="flat" :href="btn.behaviors?.[0]?.default_url" target="_blank" rel="noopener noreferrer">{{ btn.text?.content }}</v-btn>
+                    </div>
+                  </template>
+                </div>
+              </div>
+              <v-expansion-panels class="mt-4" variant="accordion">
+                <v-expansion-panel title="纯文本回退内容"><v-expansion-panel-text><pre class="preview-pre">{{ preview.text }}</pre></v-expansion-panel-text></v-expansion-panel>
+                <v-expansion-panel title="卡片 JSON 2.0 源码"><v-expansion-panel-text><pre class="preview-pre">{{ JSON.stringify(preview.card, null, 2) }}</pre></v-expansion-panel-text></v-expansion-panel>
+              </v-expansion-panels>
+            </template>
+          </v-card-text>
+          <v-card-actions><v-spacer /><v-btn variant="text" @click="preview.open = false">关闭</v-btn></v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <v-snackbar v-model="snackbar.show" :color="snackbar.color" location="bottom right">{{ snackbar.text }}</v-snackbar>
+    </v-main>
+  </v-app>
+</template>
+
+<style scoped>
+.preview-markdown { white-space: pre-wrap; line-height: 1.6; }
+.preview-pre { white-space: pre-wrap; word-break: break-word; font-size: 12px; margin: 0; }
+</style>

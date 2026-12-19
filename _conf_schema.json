@@ -1,4 +1,16 @@
 {
+  "ftc_rules_enabled": {
+    "description": "启用 FTC 规则版本更新",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后自动检查 FTC Competition Manual；本地保存当前版与上一版，首次基线静默，只有能对比出规则差异时才通知手动选择的目标。"
+  },
+  "frc_rules_enabled": {
+    "description": "启用 FRC 规则版本更新",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后自动检查 FRC Game Manual；本地保存当前版与上一版，首次基线静默，只有能对比出规则差异时才通知手动选择的目标。"
+  },
   "enabled": {
     "description": "启用后台自动轮询",
     "type": "bool",
@@ -45,7 +57,15 @@
     "description": "摘要使用的 Chat Provider ID",
     "type": "string",
     "default": "deepseek/deepseek-flash",
-    "hint": "留空或调用失败时自动降级为标题 + 原文链接。"
+    "hint": "固定模型或自动解析失败时的回退 Provider ID；留空则仅使用核心解析的模型。"
+  },
+  "summary_model_mode": {
+    "description": "摘要模型选择模式",
+    "type": "string",
+    "options": ["auto", "fixed"],
+    "labels": ["跟随当前对话 / 核心默认（推荐）", "使用固定 Provider ID"],
+    "default": "auto",
+    "hint": "auto：优先使用目标会话当前模型，后台轮询沿用 AstrBot 核心的默认/会话模型安排，失败再回退到 summary_provider_id；fixed：直接使用 summary_provider_id。"
   },
   "summary_max_source_chars": {
     "description": "摘要原文截断长度（字符）",
@@ -57,7 +77,7 @@
     "description": "自动提取新 Team Update PDF 正文用于摘要",
     "type": "bool",
     "default": true,
-    "hint": "仅对新检测到的 Team Update PDF（<=2MB，最多4页）按需抓取，静默基线阶段不会下载 PDF。"
+    "hint": "仅对新检测到的 Team Update PDF（<=8MB，最多 10 页，兼容 application/octet-stream，按 %PDF- 魔数校验）按需抓取，静默基线阶段不会下载 PDF。"
   },
   "seen_retention_days": {
     "description": "已见条目去重保留天数",
@@ -75,7 +95,7 @@
     "description": "单次轮询每个订阅最多推送条数",
     "type": "int",
     "default": 5,
-    "hint": "防止源站批量发布导致群内刷屏，超出部分仍会记为已见或按最新优先推送。"
+    "hint": "防止源站批量发布导致群内刷屏；超出部分不标记已送达，会在卡片中提示“另有 N 条”并顺延到下一轮继续推送。"
   },
   "preconfigured_subscriptions": {
     "description": "预置订阅列表（JSON 对象数组）",
