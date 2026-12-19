@@ -1,0 +1,7 @@
+name: astrbot_plugin_update_watcher
+display_name: 更新监控与摘要
+short_desc: 异步监控 FTC 规则手册 / Team Updates、RSS/Atom 与网页变更，并自动生成中文摘要推送。
+desc: 跨平台（Linux/Windows）异步更新监控插件。内置 FTC Competition Manual 与 Team Updates（ftc-resources.firstinspires.org）实时解析器、通用 RSS 2.0/Atom 1.0 订阅器及支持 CSS 选择器与 ETag/Last-Modified 的网页变更监控器。支持首次运行静默建立基线（不刷屏）、SQLite 90 天去重、连续失败指数退避与 5 次熔断告警、AstrBot LLM 中文要点摘要与优雅降级。
+author: Minec
+version: 1.0.0
+astrbot_version: ">=4.26,<5"

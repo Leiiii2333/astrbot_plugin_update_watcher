@@ -1,0 +1,86 @@
+{
+  "enabled": {
+    "description": "启用后台自动轮询",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后不再自动轮询推送，但手动 /watch_check 与 LLM 工具仍可用。"
+  },
+  "poll_interval_minutes": {
+    "description": "轮询间隔（分钟）",
+    "type": "int",
+    "default": 30,
+    "hint": "建议 15 至 180 分钟，最小 5 分钟。"
+  },
+  "request_timeout_seconds": {
+    "description": "HTTP 请求超时（秒）",
+    "type": "int",
+    "default": 20,
+    "hint": "单次抓取请求超时时间，范围 5 至 120。"
+  },
+  "request_attempts": {
+    "description": "HTTP 失败重试次数",
+    "type": "int",
+    "default": 2,
+    "hint": "遇 5xx 或瞬时网络异常的最大尝试次数，范围 1 至 5。"
+  },
+  "proxy": {
+    "description": "专用 HTTP 代理（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "留空则自动继承 AstrBot 全局 cmd_config.json 的 http_proxy；如需直连可在全局留空或按网络环境设置。"
+  },
+  "seed_on_first_run": {
+    "description": "首次运行静默建立基线",
+    "type": "bool",
+    "default": true,
+    "hint": "强烈建议开启。新订阅首次抓取时仅写入已见基线，避免把历史 TU01-TU14 等旧条目刷屏推送到群内。"
+  },
+  "enable_llm_summary": {
+    "description": "启用 LLM 中文摘要",
+    "type": "bool",
+    "default": true,
+    "hint": "全局开关；单群还可通过 /watch_summary on|off 单独控制。"
+  },
+  "summary_provider_id": {
+    "description": "摘要使用的 Chat Provider ID",
+    "type": "string",
+    "default": "deepseek/deepseek-flash",
+    "hint": "留空或调用失败时自动降级为标题 + 原文链接。"
+  },
+  "summary_max_source_chars": {
+    "description": "摘要原文截断长度（字符）",
+    "type": "int",
+    "default": 5000,
+    "hint": "限制传给 LLM 的正文/PDF 摘要长度，防止 token 膨胀。"
+  },
+  "extract_ftc_pdf_text": {
+    "description": "自动提取新 Team Update PDF 正文用于摘要",
+    "type": "bool",
+    "default": true,
+    "hint": "仅对新检测到的 Team Update PDF（<=2MB，最多4页）按需抓取，静默基线阶段不会下载 PDF。"
+  },
+  "seen_retention_days": {
+    "description": "已见条目去重保留天数",
+    "type": "int",
+    "default": 90,
+    "hint": "超过该天数的历史去重记录将自动清理。"
+  },
+  "max_failures_before_trip": {
+    "description": "连续投递失败熔断阈值",
+    "type": "int",
+    "default": 5,
+    "hint": "同一目标连续发送失败达到该次数后自动熔断并向管理员发送一次告警，修复后用 /watch_reset 恢复。"
+  },
+  "max_items_per_poll_per_sub": {
+    "description": "单次轮询每个订阅最多推送条数",
+    "type": "int",
+    "default": 5,
+    "hint": "防止源站批量发布导致群内刷屏，超出部分仍会记为已见或按最新优先推送。"
+  },
+  "preconfigured_subscriptions": {
+    "description": "预置订阅列表（JSON 对象数组）",
+    "type": "list",
+    "default": [],
+    "hint": "插件启动时幂等导入 SQLite。每项支持 umo、source_type（ftc_gm/rss/webpage）、url、name、css_selector、summary_enabled、enabled。"
+  }
+}
