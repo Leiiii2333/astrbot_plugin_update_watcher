@@ -799,6 +799,7 @@ class UpdateWatcherPlugin(Star):
         tu_pdf_url: str,
         *,
         allow_fetch: bool = True,
+        save: bool = True,
     ) -> str:
         """Return official Team Update text from local archive, fetching the single TU PDF if needed."""
         label = normalize_tu_label(version) if re.search(r"\d+", str(version or "")) else ""
@@ -820,13 +821,14 @@ class UpdateWatcherPlugin(Star):
             normalized = normalize_rule_text(text)
             if len(normalized.strip()) < 10:
                 return ""
-            self._rule_store.save_tu_archive(
-                spec.key,
-                label,
-                pdf_url=str(resp.url) or tu_pdf_url,
-                markdown=normalized,
-                from_combined=False,
-            )
+            if save:
+                self._rule_store.save_tu_archive(
+                    spec.key,
+                    label,
+                    pdf_url=str(resp.url) or tu_pdf_url,
+                    markdown=normalized,
+                    from_combined=False,
+                )
             return normalized
         except SSRFBlockedError:
             raise
@@ -2519,9 +2521,26 @@ class UpdateWatcherPlugin(Star):
             meta = current[0] if current else None
             tu_text = ""
             tu_entry = None
+            resolved_tu_url = (meta.tu_pdf_url if meta else "") or ""
             if meta is not None and re.search(r"\d+", meta.version or ""):
                 tu_entry = self._rule_store.get_tu_archive(spec.key, normalize_tu_label(meta.version))
                 tu_text = str((tu_entry or {}).get("markdown") or "").strip()
+                if not resolved_tu_url:
+                    resolved_tu_url = str((tu_entry or {}).get("pdf_url") or "")
+                # If this source hasn't been backfilled yet (e.g. FRC), fetch only the current single TU PDF read-only.
+                if not tu_text:
+                    if not resolved_tu_url and hasattr(self._get_fetcher(), "_request_get"):
+                        try:
+                            page_resp = await self._get_fetcher()._request_get(spec.page_url, max_bytes=4 * 1024 * 1024)
+                            page_resp.raise_for_status()
+                            disc = await asyncio.to_thread(discover_manual_details, spec, page_resp.text)
+                            resolved_tu_url = disc.tu_pdf_url or resolved_tu_url
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("[%s] 测试推送探测 %s 当期 TU 链接失败：%s", PLUGIN_NAME, spec.key, exc)
+                    if resolved_tu_url:
+                        tu_text = await self._ensure_tu_archive_text(
+                            spec, meta.version, resolved_tu_url, allow_fetch=True, save=False,
+                        )
 
             provider_id = (
                 await self._resolve_rule_provider_id(umo)
@@ -2529,12 +2548,14 @@ class UpdateWatcherPlugin(Star):
                 else ""
             )
             used_ai = False
+            show_ai_fallback_note = True
             if tu_text:
                 if diffs:
                     d = diffs[0]
                     old_v, new_v, counts = d["old_version"], d["new_version"], d["counts"]
                 else:
-                    old_v = self._rule_store.get_previous(spec.key)[0].version if self._rule_store.get_previous(spec.key) else "上一版"
+                    prev = self._rule_store.get_previous(spec.key)
+                    old_v = prev[0].version if prev else "上一版"
                     new_v = meta.version if meta else "当前版"
                     counts = {}
                     d = {"counts": {}, "changes": []}
@@ -2550,6 +2571,7 @@ class UpdateWatcherPlugin(Star):
                     )
                 else:
                     summary_text = deterministic_rule_summary(d, spec.label, old_v, new_v, tu_text=tu_text)
+                    show_ai_fallback_note = use_ai
             elif diffs:
                 d = diffs[0]
                 old_v, new_v, counts = d["old_version"], d["new_version"], d["counts"]
@@ -2563,17 +2585,20 @@ class UpdateWatcherPlugin(Star):
                     )
                 else:
                     summary_text = deterministic_rule_summary(d, spec.label, old_v, new_v)
+                    show_ai_fallback_note = use_ai
             elif current is not None:
                 old_v, new_v = "基线", current[0].version
                 counts = {}
+                show_ai_fallback_note = False
                 summary_text = (
                     f"## 一句话重点\n- [测试推送] 当前本地基线为 {current[0].version}（{current[0].effective_format().upper()}），"
-                    "用于验证卡片排版与双按钮链接。\n\n"
+                    "尚未抓取到当期 TU 原文或差异，本次仅验证卡片排版与双按钮链接。\n\n"
                     "## 分类变更要点\n- **通道自检**：本次测试不会修改本地基线、已读记录或熔断状态。"
                 )
             else:
                 old_v, new_v = "TU14", "TU15 (测试)"
                 counts = {"added": 1, "modified": 2, "removed": 0}
+                show_ai_fallback_note = False
                 summary_text = (
                     "## 一句话重点\n- [测试推送] 验证规则更新卡片排版、分类要点与双按钮链接。\n\n"
                     "## 分类变更要点\n- **赛场与比赛规则**：示例条目 G101 得分规则说明。\n"
@@ -2581,7 +2606,7 @@ class UpdateWatcherPlugin(Star):
                     "## 关键英文原文对照\n- `Sample Team Update verification clause.` → 示例测试条款（非真实规则变动）。"
                 )
             manual_url = (meta.manual_url if meta else "") or spec.page_url
-            tu_pdf_url = (meta.tu_pdf_url if meta else "") or (str((tu_entry or {}).get("pdf_url") or "")) or spec.page_url
+            tu_pdf_url = resolved_tu_url or spec.page_url
             fmt = (meta.effective_format() if meta else "") or "html"
             test_label = f"[测试推送] {spec.label}"
             template = "green" if spec.key == FTC_RULES_KEY else "orange"
@@ -2596,6 +2621,7 @@ class UpdateWatcherPlugin(Star):
                 source_format=fmt,
                 template=template,
                 used_ai=used_ai,
+                show_ai_fallback_note=show_ai_fallback_note,
             )
             text = build_rule_update_text(
                 source_label=test_label,
@@ -2607,6 +2633,7 @@ class UpdateWatcherPlugin(Star):
                 tu_pdf_url=tu_pdf_url,
                 source_format=fmt,
                 used_ai=used_ai,
+                show_ai_fallback_note=show_ai_fallback_note,
             )
             ok, channel = await self._send_card_or_text_diagnostic(umo, card=card, text=text)
             ai_tag = "AI 摘要" if used_ai else "本地摘要"

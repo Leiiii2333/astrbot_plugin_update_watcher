@@ -312,7 +312,7 @@ class RuleVersionStore:
         """Update current.json metadata in place without rewriting raw/txt files."""
         meta_path = self._file(source_key, "current", "json")
         if meta_path.is_file():
-            _atomic_write(meta_path, json.dumps(meta.to_dict(), ensure_ascii=False, indent=1))
+            _atomic_write(meta_path, json.dumps(asdict(meta), ensure_ascii=False, indent=1))
 
     def promote_pending(self, source_key: str) -> bool:
         pending = self._load_slot(source_key, "pending")

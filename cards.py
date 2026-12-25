@@ -178,28 +178,34 @@ def build_rule_update_card(
     source_format: str = "",
     template: str = "blue",
     used_ai: bool = True,
+    show_ai_fallback_note: bool = True,
 ) -> dict[str, Any]:
     """Member-friendly Feishu Card JSON 2.0 notification with dual official links."""
     added = int(counts.get("added") or 0)
     modified = int(counts.get("modified") or 0)
     removed = int(counts.get("removed") or 0)
-    tags: list[dict[str, Any]] = [
-        {"tag": "text_tag", "text": {"tag": "plain_text", "content": f"+{added} 新增"}, "color": "green"},
-        {"tag": "text_tag", "text": {"tag": "plain_text", "content": f"{modified} 修改"}, "color": "blue"},
-        {"tag": "text_tag", "text": {"tag": "plain_text", "content": f"{removed} 删除"}, "color": "red"},
-    ]
     fmt = (source_format or "").strip().upper()
+    tags: list[dict[str, Any]] = []
     if fmt in ("HTML", "PDF"):
         tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": fmt}, "color": "turquoise"})
+    if added + modified + removed > 0:
+        if added > 0:
+            tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": f"+{added} 新增"}, "color": "green"})
+        if modified > 0:
+            tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": f"{modified} 修改"}, "color": "blue"})
+        if removed > 0 and len(tags) < 3:
+            tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": f"{removed} 删除"}, "color": "red"})
+    else:
+        tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": "官方 TU 摘要" if used_ai else "当前基线"}, "color": "blue"})
 
     header: dict[str, Any] = {
         "title": {"tag": "plain_text", "content": f"{source_label} · 规则更新"},
         "subtitle": {"tag": "plain_text", "content": f"{old_version} → {new_version}"},
         "template": template,
-        "text_tag_list": tags,
+        "text_tag_list": tags[:3],
     }
     body = (summary_text or "").strip()[:5000]
-    if not used_ai:
+    if not used_ai and show_ai_fallback_note:
         body = "（AI 摘要暂不可用，以下为本地分类摘要）\n" + body
     elements: list[dict[str, Any]] = [
         {"tag": "markdown", "content": body},
@@ -240,13 +246,18 @@ def build_rule_update_text(
     tu_pdf_url: str = "",
     source_format: str = "",
     used_ai: bool = True,
+    show_ai_fallback_note: bool = True,
 ) -> str:
     fmt_tag = f" [{source_format.upper()}]" if source_format else ""
+    added = int(counts.get("added") or 0)
+    modified = int(counts.get("modified") or 0)
+    removed = int(counts.get("removed") or 0)
     lines = [
         f"【规则更新】{source_label}{fmt_tag} {old_version} → {new_version}",
-        f"新增 {counts.get('added', 0)} 条 | 修改 {counts.get('modified', 0)} 条 | 删除 {counts.get('removed', 0)} 条",
     ]
-    if not used_ai:
+    if added + modified + removed > 0:
+        lines.append(f"新增 {added} 条 | 修改 {modified} 条 | 删除 {removed} 条")
+    if not used_ai and show_ai_fallback_note:
         lines.append("（AI 摘要暂不可用，以下为本地分类摘要）")
     lines.append("")
     lines.append((summary_text or "").strip())
