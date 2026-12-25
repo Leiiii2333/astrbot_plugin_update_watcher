@@ -2300,6 +2300,392 @@ class UpdateWatcherPlugin(Star):
             count = await self.store.reset_delivery_state(event.unified_msg_origin)
             yield event.plain_result(f"已重置当前会话的投递熔断状态（清理 {count} 条记录）。")
 
+    async def _find_subscription_in_chat(self, umo: str, identifier: str) -> Subscription | None:
+        ident = (identifier or "").strip()
+        if not ident:
+            return None
+        subs = await self.store.list_subscriptions(umo=umo)
+        num_str = ident.lstrip("#")
+        if num_str.isdigit():
+            wanted_id = int(num_str)
+            for s in subs:
+                if s.id == wanted_id:
+                    return s
+        low = ident.lower()
+        for s in subs:
+            if s.source_key.lower() == low or (s.name or "").strip().lower() == low:
+                return s
+        for s in subs:
+            if low in (s.name or "").lower() or low in s.source_key.lower():
+                return s
+        return None
+
+    async def _send_card_or_text_diagnostic(
+        self,
+        umo: str,
+        *,
+        card: dict[str, Any],
+        text: str,
+    ) -> tuple[bool, str]:
+        """Deliver a test payload without mutating delivery/seen state; report channel used."""
+        lark_info = self._lark_target(umo)
+        if lark_info is not None:
+            if await self._send_lark_card(lark_info, umo, card):
+                return True, "飞书 Card 2.0"
+            if await self._send_text(umo, text):
+                return True, "纯文本（飞书卡片回退）"
+            return False, "飞书 Card 2.0 与纯文本均失败"
+        if await self._send_text(umo, text):
+            return True, "纯文本"
+        return False, "纯文本投递失败"
+
+    @filter.command("watch_status", alias={"watch_doctor"})
+    async def cmd_watch_status(self, event: AstrMessageEvent):
+        """只读查看更新监控运行状态、规则引擎基线、投递通道与熔断/免打扰健康度：/watch_status [detail]"""
+        if not self._initialized:
+            await self.initialize()
+        arg = _strip_cmd_prefix(event.get_message_str(), ("watch_status", "watch_doctor")).lower()
+        show_detail = arg in ("detail", "full", "verbose", "all", "详细")
+        umo = event.unified_msg_origin
+
+        enabled = bool(self.config.get("enabled", True))
+        interval = _safe_int(self.config.get("poll_interval_minutes", 30), 30, minimum=5, maximum=1440)
+        loop_running = bool(self._poll_task is not None and not self._poll_task.done())
+        loop_label = "运行中" if loop_running else ("已停用" if not enabled else "待启动/未运行")
+
+        llm_enabled = bool(self.config.get("enable_llm_summary", True))
+        provider_id = await self._resolve_rule_provider_id(umo) if llm_enabled else ""
+        llm_label = f"开启（模型：{provider_id or '未解析/回退本地摘要'}）" if llm_enabled else "关闭"
+
+        quiet_enabled = bool(self.config.get("quiet_hours_enabled", False))
+        quiet_start = str(self.config.get("quiet_hours_start", "23:00") or "23:00")
+        quiet_end = str(self.config.get("quiet_hours_end", "07:30") or "07:30")
+        quiet_bypass = bool(self.config.get("quiet_hours_bypass_rules", True))
+        quiet_now = self._is_quiet_hours()
+        total_quiet = await self.store.count_quiet_queue()
+
+        subs = await self.store.list_subscriptions(umo=umo)
+        enabled_subs = sum(1 for s in subs if s.enabled)
+        chat_sub_ids = {s.id for s in subs}
+        chat_quiet_rows = [
+            row for row in await self.store.list_quiet_queue()
+            if int(row.get("sub_id") or 0) in chat_sub_ids
+        ]
+
+        quiet_label = (
+            f"开启（{quiet_start}-{quiet_end} UTC+8 | {'当前静默中' if quiet_now else '非静默'} | "
+            f"规则绕过:{'开' if quiet_bypass else '关'} | 暂存 本会话 {len(chat_quiet_rows)} / 全局 {total_quiet}）"
+            if quiet_enabled
+            else f"关闭（暂存队列：{total_quiet}）"
+        )
+
+        breaker = await self.store.get_delivery_state(umo)
+        if breaker.tripped:
+            breaker_label = f"已熔断（连续失败 {breaker.consecutive_failures} 次，管理员可用 /watch_reset 恢复）"
+        elif breaker.backoff_until > self._now():
+            wait_s = max(1, int(breaker.backoff_until - self._now()))
+            breaker_label = f"退避中（失败 {breaker.consecutive_failures} 次，约 {wait_s}s 后重试）"
+        else:
+            breaker_label = "正常"
+        channel_label = "飞书 Card 2.0 可用" if self._lark_target(umo) is not None else "纯文本通道"
+
+        lines = [
+            "【更新监控状态检查 · v3.0.0】",
+            f"- 调度引擎：{loop_label} | 全局间隔：{interval} 分钟 | 首次静默建基线：{'开' if self.config.get('seed_on_first_run', True) else '关'}",
+            f"- LLM 摘要：{llm_label}",
+            f"- 免打扰时段：{quiet_label}",
+            f"- 当前会话（{_mask_target(umo)}）：{channel_label} | 投递状态：{breaker_label} | 订阅：启用 {enabled_subs} / 共 {len(subs)}",
+            "- 规则引擎状态：",
+        ]
+        for rs in self._rule_status():
+            cur_v = rs["current_version"] or "尚无基线"
+            cur_fmt = f" ({rs['current_format'].upper()})" if rs["current_format"] else ""
+            pending_part = f" | 待投递:{rs['pending_version']}" if rs["pending_version"] else ""
+            err_part = f" | 错误:{rs['last_error'][:60]}" if rs["last_error"] else ""
+            lines.append(
+                f"  · {rs['key']} [{'开' if rs['enabled'] else '关'}]：{cur_v}{cur_fmt}{pending_part} | "
+                f"历史 {rs['history_count']} / TU归档 {rs['tu_archive_count']} / 差异 {rs['diff_count']} | "
+                f"上次检查：{_format_ts(rs['last_checked_at'])}{err_part}"
+            )
+
+        if show_detail:
+            all_hist = await self.store.list_delivery_history(50)
+            chat_hist = [row for row in all_hist if str(row.get("umo") or "") == umo][:5]
+            lines.append(f"- 本会话最近投递（最多 5 条，命中 {len(chat_hist)} 条）：")
+            if not chat_hist:
+                lines.append("  · 暂无投递记录")
+            for row in chat_hist:
+                lines.append(
+                    f"  · [{_format_ts(row.get('delivered_at'))}] {row.get('sub_name') or row.get('source_key')}："
+                    f"{str(row.get('title') or '')[:60]}"
+                )
+            if chat_quiet_rows:
+                lines.append(f"- 本会话免打扰暂存（最多 5 条，共 {len(chat_quiet_rows)} 条）：")
+                for qrow in chat_quiet_rows[:5]:
+                    payload = qrow.get("payload") or {}
+                    lines.append(f"  · #{qrow.get('sub_id')} {str(payload.get('title') or qrow.get('item_id') or '')[:60]}")
+
+        yield event.plain_result("\n".join(lines))
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("watch_test", alias={"watch_ping"})
+    async def cmd_watch_test(self, event: AstrMessageEvent):
+        """（管理员）向当前会话发送无副作用测试卡片/文本，验证渲染与投递通道：/watch_test [ftc|frc|card|编号|名称]"""
+        if not self._initialized:
+            await self.initialize()
+        umo = event.unified_msg_origin
+        arg = _strip_cmd_prefix(event.get_message_str(), ("watch_test", "watch_ping"))
+        low = arg.lower()
+
+        target_rule_key = ""
+        target_sub: Subscription | None = None
+        if low in ("", "card", "rule", "ftc", "ftc_rules"):
+            target_rule_key = FTC_RULES_KEY
+        elif low in ("frc", "frc_rules"):
+            target_rule_key = FRC_RULES_KEY
+        else:
+            target_sub = await self._find_subscription_in_chat(umo, arg)
+            if target_sub is None:
+                yield event.plain_result(
+                    f"未找到匹配的订阅 `{arg}`。\n"
+                    "用法：/watch_test [ftc|frc|card|订阅编号|名称]\n"
+                    "（发送测试推送验证飞书 Card 2.0 / 纯文本渲染，不写入基线或投递记录）"
+                )
+                return
+            if target_sub.source_type in RULE_SOURCE_KEYS:
+                target_rule_key = target_sub.source_type
+
+        if target_rule_key:
+            spec = RULE_SOURCE_SPECS[target_rule_key]
+            current = self._rule_store.get_current(spec.key)
+            diffs = self._rule_store.list_diffs(spec.key)
+            if diffs:
+                d = diffs[0]
+                old_v, new_v, counts = d["old_version"], d["new_version"], d["counts"]
+                summary_text = deterministic_rule_summary(d, spec.label, old_v, new_v)
+            elif current is not None:
+                old_v, new_v = "基线", current[0].version
+                counts = {"added": 0, "modified": 0, "removed": 0}
+                summary_text = (
+                    f"## 一句话重点\n- [测试推送] 当前本地基线为 {current[0].version}（{current[0].effective_format().upper()}），"
+                    "用于验证卡片排版与双按钮链接。\n\n"
+                    "## 分类变更要点\n- **通道自检**：本次测试不会修改本地基线、已读记录或熔断状态。"
+                )
+            else:
+                old_v, new_v = "TU14", "TU15 (测试)"
+                counts = {"added": 1, "modified": 2, "removed": 0}
+                summary_text = (
+                    "## 一句话重点\n- [测试推送] 验证规则更新卡片排版、分类要点与双按钮链接。\n\n"
+                    "## 分类变更要点\n- **赛场与比赛规则**：示例条目 G101 得分规则说明。\n"
+                    "- **机器人结构**：示例条目 R101 重量/尺寸检录说明。\n\n"
+                    "## 关键英文原文对照\n- `Sample Team Update verification clause.` → 示例测试条款（非真实规则变动）。"
+                )
+            meta = current[0] if current else None
+            manual_url = (meta.manual_url if meta else "") or spec.page_url
+            tu_pdf_url = (meta.tu_pdf_url if meta else "") or spec.page_url
+            fmt = (meta.effective_format() if meta else "") or "html"
+            test_label = f"[测试推送] {spec.label}"
+            template = "green" if spec.key == FTC_RULES_KEY else "orange"
+            card = build_rule_update_card(
+                source_label=test_label,
+                old_version=old_v,
+                new_version=new_v,
+                summary_text=summary_text,
+                counts=counts,
+                manual_url=manual_url,
+                tu_pdf_url=tu_pdf_url,
+                source_format=fmt,
+                template=template,
+                used_ai=False,
+            )
+            text = build_rule_update_text(
+                source_label=test_label,
+                old_version=old_v,
+                new_version=new_v,
+                summary_text=summary_text,
+                counts=counts,
+                manual_url=manual_url,
+                tu_pdf_url=tu_pdf_url,
+                source_format=fmt,
+                used_ai=False,
+            )
+            ok, channel = await self._send_card_or_text_diagnostic(umo, card=card, text=text)
+            if ok:
+                yield event.plain_result(
+                    f"测试推送已发送：{spec.label} ({old_v} → {new_v})\n"
+                    f"通道：{channel} | 说明：未写入基线、已读或投递历史。"
+                )
+            else:
+                yield event.plain_result(f"测试推送失败（{channel}），请检查机器人发消息权限或 /watch_status。")
+            return
+
+        assert target_sub is not None
+        if target_sub.source_type not in SUPPORTED_SOURCE_TYPES:
+            yield event.plain_result(f"订阅 #{target_sub.id} 类型 `{target_sub.source_type}` 已移除，无法发送测试推送。")
+            return
+        try:
+            result = await self._fetch_for_source(target_sub, use_conditional=False)
+        except Exception as exc:  # noqa: BLE001
+            yield event.plain_result(f"测试抓取失败（{target_sub.name}）：{type(exc).__name__}: {exc}")
+            return
+        if not result.items:
+            yield event.plain_result(f"订阅 #{target_sub.id}（{target_sub.name}）当前未返回任何条目，无法生成测试推送。")
+            return
+        item = result.items[0]
+        summary = await summarize_item_structured(
+            self.context, item, source_name=target_sub.name or target_sub.source_key, enable_llm=False,
+        )
+        source_label = f"[测试推送] {target_sub.name or target_sub.source_key}"
+        card = build_preview_card(item, summary, source_name=source_label)
+        text = build_items_text([(item, summary)], source_name=source_label)
+        ok, channel = await self._send_card_or_text_diagnostic(umo, card=card, text=text)
+        if ok:
+            yield event.plain_result(
+                f"测试推送已发送：#{target_sub.id} {target_sub.name}（最新条目：{item.title[:60]}）\n"
+                f"通道：{channel} | 说明：未写入基线、已读或投递历史。"
+            )
+        else:
+            yield event.plain_result(f"测试推送失败（{channel}），请检查机器人发消息权限。")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("watch_probe")
+    async def cmd_watch_probe(self, event: AstrMessageEvent):
+        """（管理员）只读探测官方规则源、已订阅源或任意 URL 的连通性、解析与关键词过滤结果：/watch_probe <ftc|frc|编号|名称|URL>"""
+        if not self._initialized:
+            await self.initialize()
+        umo = event.unified_msg_origin
+        arg = _strip_cmd_prefix(event.get_message_str(), ("watch_probe",))
+        if not arg:
+            yield event.plain_result(
+                "用法：/watch_probe <ftc|frc|订阅编号|名称|URL|github_releases owner/repo>\n"
+                "说明：纯只读探测连通性、格式选择与关键词过滤，不写数据库、不改基线、不推送消息。"
+            )
+            return
+
+        t0 = time.perf_counter()
+        rule_key = _normalize_rule_source_arg(arg)
+        sub = None if rule_key else await self._find_subscription_in_chat(umo, arg)
+        if sub is not None and sub.source_type in RULE_SOURCE_KEYS:
+            rule_key = sub.source_type
+
+        if rule_key:
+            spec = RULE_SOURCE_SPECS[rule_key]
+            try:
+                discovery = await discover_manual_details(self._get_fetcher(), spec)
+                if spec.key == FRC_RULES_KEY:
+                    prefer_html = await self._probe_frc_prefer_html(discovery.html_url, discovery.pdf_url)
+                    chosen = "HTML（新鲜度匹配）" if prefer_html else "PDF（HTML 缺失或滞后自动回退）"
+                else:
+                    chosen = "HTML（官方 cm-html）" if discovery.html_url else "PDF（回退）"
+            except Exception as exc:  # noqa: BLE001
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                yield event.plain_result(f"探测失败 [{spec.key}]（{elapsed_ms} ms）：{type(exc).__name__}: {exc}")
+                return
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            lines = [
+                f"【只读探测 · {spec.label}】耗时 {elapsed_ms} ms",
+                f"- 判定抓取格式：{chosen}",
+                f"- 版本线索：{discovery.version_hint or '（从重定向文件名提取）'}",
+                f"- HTML 入口：{discovery.html_url or '无'}",
+                f"- PDF 入口：{discovery.pdf_url or '无'}",
+                f"- 当期 TU PDF：{discovery.tu_pdf_url or '未识别'}",
+                f"- 可回溯往期 TU：{len(discovery.tu_links)} 期 | Combined PDF：{'有' if discovery.combined_tu_url else '无'}",
+            ]
+            yield event.plain_result("\n".join(lines))
+            return
+
+        if sub is not None:
+            if sub.source_type not in SUPPORTED_SOURCE_TYPES:
+                yield event.plain_result(f"订阅 #{sub.id} 类型 `{sub.source_type}` 已移除，无法探测。")
+                return
+            try:
+                result = await self._fetch_for_source(sub, use_conditional=False)
+            except Exception as exc:  # noqa: BLE001
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                yield event.plain_result(f"探测失败 [#{sub.id} {sub.name}]（{elapsed_ms} ms）：{type(exc).__name__}: {exc}")
+                return
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            matched = [it for it in result.items if _matches_keywords(it, sub.include_keywords, sub.exclude_keywords)]
+            dropped = len(result.items) - len(matched)
+            lines = [
+                f"【只读探测 · #{sub.id} {sub.name}】耗时 {elapsed_ms} ms",
+                f"- 类型：{sub.source_type} | HTTP：{result.status_code} | 解析条目：{len(result.items)} 条",
+            ]
+            if sub.include_keywords or sub.exclude_keywords:
+                lines.append(
+                    f"- 关键词过滤：命中 {len(matched)} / 拦截 {dropped}"
+                    f"（白名单:{','.join(sub.include_keywords) or '无'} | 黑名单:{','.join(sub.exclude_keywords) or '无'}）"
+                )
+            for it in (matched or result.items)[:3]:
+                dt = f" [{it.published_at}]" if it.published_at else ""
+                lines.append(f"- {it.title[:70]}{dt}\n  {it.url}")
+            if not result.items:
+                lines.append("- 当前源返回 0 条记录。")
+            yield event.plain_result("\n".join(lines))
+            return
+
+        # Ad-hoc URL or GitHub owner/repo probe
+        parts = arg.split(maxsplit=1)
+        explicit_type = parts[0].lower() if (len(parts) == 2 and parts[0].lower() in ("rss", "json_feed", "github_releases", "webpage")) else ""
+        target_raw = parts[1].strip() if explicit_type else arg.strip()
+        stype = explicit_type
+        if not stype:
+            if target_raw.lower().startswith("github:"):
+                stype = "github_releases"
+                target_raw = target_raw.split(":", 1)[1].strip()
+            elif "github.com/" in target_raw.lower() and "/releases" in target_raw.lower():
+                stype = "github_releases"
+            elif re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", target_raw):
+                stype = "github_releases"
+            elif target_raw.lower().split("?", 1)[0].endswith(".json"):
+                stype = "json_feed"
+            elif target_raw.startswith(("http://", "https://")):
+                stype = "rss"
+            else:
+                yield event.plain_result(
+                    f"无法识别探测目标 `{arg}`。\n"
+                    "可传：`ftc`、`frc`、已订阅编号/名称、`https://...` 或 `owner/repo`。"
+                )
+                return
+
+        try:
+            url = normalize_github_releases_url(target_raw) if stype == "github_releases" else target_raw
+            if not url.startswith(("http://", "https://")):
+                raise ValueError("URL 必须以 http:// 或 https:// 开头")
+            probe_sub = Subscription(
+                id=0,
+                umo=umo,
+                source_key=f"probe:{stype}",
+                source_type=stype,
+                url=url,
+                name="probe",
+                css_selector="",
+                summary_enabled=False,
+                enabled=True,
+                baseline_seeded=True,
+                last_checked_at=0.0,
+                last_error="",
+                created_at=0.0,
+                updated_at=0.0,
+            )
+            result = await self._fetch_for_source(probe_sub, use_conditional=False)
+        except Exception as exc:  # noqa: BLE001
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            yield event.plain_result(f"探测失败 [{stype}]（{elapsed_ms} ms）：{type(exc).__name__}: {exc}")
+            return
+
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        lines = [
+            f"【只读探测 · {stype}】耗时 {elapsed_ms} ms | HTTP {result.status_code} | 条目 {len(result.items)} 条",
+            f"- 目标：{url}",
+        ]
+        for it in result.items[:3]:
+            dt = f" [{it.published_at}]" if it.published_at else ""
+            lines.append(f"- {it.title[:70]}{dt}\n  {it.url}")
+        if not result.items:
+            lines.append("- 未解析到任何条目。")
+        yield event.plain_result("\n".join(lines))
+
     # ---- LLM Tools ----
 
     @filter.llm_tool(name="check_update_feeds")

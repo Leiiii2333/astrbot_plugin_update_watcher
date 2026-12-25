@@ -11,3 +11,7 @@ Local markdown files under `.scratch/<feature-slug>/`. See [docs/agents/issue-tr
 ### Domain docs
 
 Single-context (`GLOSSARY.md` + `docs/adr/` at the repo root). See [docs/agents/domain.md](docs/agents/domain.md).
+
+### Verification skill
+
+End-to-end isolated verification harness covering IM commands and the offline Web Console: [.cursor/skills/verify-update-watcher/SKILL.md](.cursor/skills/verify-update-watcher/SKILL.md) and its feature map [.cursor/skills/verify-update-watcher/features/README.md](.cursor/skills/verify-update-watcher/features/README.md).

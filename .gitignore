@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.scratch/.verify-runs/
+.scratch/verify-evidence/
+web_src/node_modules/
+web_src/pnpm-lock.yaml
+web_src/pnpm-workspace.yaml

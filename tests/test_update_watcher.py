@@ -1300,6 +1300,112 @@ class V3FeaturesTest(BaseWatcherTest):
             ],
         )
 
+    async def test_cmd_watch_status_and_detail_masking(self) -> None:
+        raw_oc = "oc_1234567890abcdef1234567890abcdef"
+        umo = f"lark:GroupMessage:{raw_oc}"
+        instance, _ = await self.build(FakeFetcher([]))
+        instance.config["quiet_hours_enabled"] = True
+        instance.config["quiet_hours_start"] = "23:00"
+        instance.config["quiet_hours_end"] = "07:30"
+        sub, _ = await instance.store.upsert_subscription(
+            umo=umo, source_type="rss", url="https://example.com/feed", name="测试源",
+        )
+        await instance.store.enqueue_quiet_item(
+            sub.id, sub.source_key, "q1", {"item_id": "q1", "title": "夜间暂存条目"},
+        )
+        m15 = rule_updates.RuleVersionMeta(
+            source_key="ftc_rules", version="TU15",
+            manual_url="https://ftc-resources.firstinspires.org/ftc/game/cm-html",
+            source_format="html", tu_pdf_url="https://ftc-resources.firstinspires.org/ftc/game/tu-15",
+        )
+        instance._rule_store.save_current("ftc_rules", b"<html>v15</html>", "# 12\nR101 text", m15, keep_previous=False)
+
+        out = await collect(instance.cmd_watch_status(FakeEvent("/watch_status detail", umo=umo)))
+        text = out[0]
+        self.assertIn("v3.0.0", text)
+        self.assertIn("TU15 (HTML)", text)
+        self.assertIn("夜间暂存条目", text)
+        self.assertNotIn(raw_oc, text)
+        self.assertIn("oc_123...cdef", text)
+
+    async def test_cmd_watch_test_rule_and_subscription_side_effect_free(self) -> None:
+        umo = "aiocqhttp:GroupMessage:100"
+        fetcher = FakeFetcher([FetchResult(items=[make_item("t1", "测试条目标题")], content_hash="ht1")])
+        instance, _ = await self.build(fetcher)
+        sub, _ = await instance.store.upsert_subscription(
+            umo=umo, source_type="rss", url="https://example.com/feed", name="测试RSS",
+        )
+
+        # 1) Synthetic FTC rule card test (no baseline yet)
+        out_rule = await collect(instance.cmd_watch_test(FakeEvent("/watch_test ftc", umo=umo)))
+        self.assertIn("测试推送已发送", out_rule[0])
+        self.assertIn("未写入基线", out_rule[0])
+        self.assertEqual(len(self.context.sent), 1)
+        self.assertIn("[测试推送]", self.context.sent[0][1])
+
+        # 2) Existing RSS subscription test
+        out_sub = await collect(instance.cmd_watch_test(FakeEvent(f"/watch_test {sub.id}", umo=umo)))
+        self.assertIn("测试推送已发送", out_sub[0])
+        self.assertIn("测试条目标题", out_sub[0])
+        self.assertEqual(len(self.context.sent), 2)
+        self.assertIn("测试条目标题", self.context.sent[1][1])
+
+        # Verify zero mutation of delivered / delivery history / rule baselines
+        self.assertFalse(await instance.store.is_delivered_to_sub(sub.id, "t1"))
+        self.assertEqual(await instance.store.list_delivery_history(10), [])
+        self.assertIsNone(instance._rule_store.get_current("ftc_rules"))
+
+    async def test_cmd_watch_probe_rules_subscription_and_adhoc_url(self) -> None:
+        umo = "aiocqhttp:GroupMessage:100"
+        items = [
+            make_item("p1", "FTC rules update G101"),
+            make_item("p2", "Unrelated announcement"),
+        ]
+        fetcher = FakeFetcher([
+            FetchResult(items=items, content_hash="hp1", status_code=200),
+            FetchResult(items=[make_item("gh1", "SDK v10.3.0")], content_hash="hgh", status_code=200),
+        ])
+        instance, _ = await self.build(fetcher)
+        sub, _ = await instance.store.upsert_subscription(
+            umo=umo, source_type="rss", url="https://example.com/feed", name="论坛",
+            include_keywords=["rules"],
+        )
+
+        # 1) Existing subscription probe with keyword filter summary
+        out_sub = await collect(instance.cmd_watch_probe(FakeEvent(f"/watch_probe {sub.id}", umo=umo)))
+        self.assertIn("只读探测", out_sub[0])
+        self.assertIn("命中 1 / 拦截 1", out_sub[0])
+        self.assertIn("FTC rules update G101", out_sub[0])
+
+        # 2) Ad-hoc GitHub owner/repo probe
+        out_gh = await collect(instance.cmd_watch_probe(FakeEvent("/watch_probe FIRST-Tech-Challenge/FtcRobotController", umo=umo)))
+        self.assertIn("github_releases", out_gh[0])
+        self.assertIn("SDK v10.3.0", out_gh[0])
+
+        # 3) Official rule discovery probe (FTC) via mocked discover_manual_details
+        fake_disc = rule_updates.ManualDiscovery(
+            html_url="https://ftc-resources.firstinspires.org/ftc/game/cm-html",
+            pdf_url="https://ftc-resources.firstinspires.org/ftc/game/cm",
+            version_hint="TU15",
+            tu_pdf_url="https://ftc-resources.firstinspires.org/ftc/game/tu-15",
+            tu_links=[("TU14", "https://ftc-resources.firstinspires.org/ftc/game/tu-14"), ("TU15", "https://ftc-resources.firstinspires.org/ftc/game/tu-15")],
+            combined_tu_url="https://ftc-resources.firstinspires.org/ftc/game/tu-combined",
+        )
+        orig_disc = plugin_module.discover_manual_details
+        async def _fake_disc(_fetcher, _spec):
+            return fake_disc
+        plugin_module.discover_manual_details = _fake_disc
+        try:
+            out_ftc = await collect(instance.cmd_watch_probe(FakeEvent("/watch_probe ftc", umo=umo)))
+        finally:
+            plugin_module.discover_manual_details = orig_disc
+        self.assertIn("只读探测 · FTC Competition Manual", out_ftc[0])
+        self.assertIn("HTML（官方 cm-html）", out_ftc[0])
+        self.assertIn("可回溯往期 TU：2 期", out_ftc[0])
+        # Probe must not create any rule baseline or send any message
+        self.assertIsNone(instance._rule_store.get_current("ftc_rules"))
+        self.assertEqual(self.context.sent, [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

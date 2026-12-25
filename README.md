@@ -25,6 +25,9 @@
 - `/watch_add <ftc_rules|frc_rules|rss|webpage|github_releases|json_feed> [url] [名称] [--selector=CSS] [--include=词1,词2] [--exclude=词3] [--interval=60]`（管理员）
 - `/watch_del <编号|名称|source_key>`（管理员）
 - `/watch_list`：查看当前会话订阅、过滤条件、独立间隔与熔断状态。
+- `/watch_status [detail]`（别名 `/watch_doctor`）：所有群成员可查插件运行状态、规则引擎基线/归档计数、投递通道（飞书 Card 2.0 / 纯文本）、免打扰与熔断健康度；加 `detail` 附本会话最近投递与静默暂存。
+- `/watch_test [ftc|frc|card|编号|名称]`（管理员，别名 `/watch_ping`）：向当前会话发送无副作用的 `[测试推送]` 卡片或文本，验证渲染与权限，不污染基线或投递记录。
+- `/watch_probe <ftc|frc|编号|名称|URL|owner/repo>`（管理员）：纯只读探测官方规则源格式选择（HTML/PDF 回退）、订阅源关键词过滤命中率或任意新源连通性，不写数据库、不推群。
 - `/watch_history [ftc|frc] [规则编号|TU期次]`：所有群成员可查规则演变时间线或某条规则历次变动。
 - `/watch_backfill [ftc|frc|all] [--ai]`（管理员）：手动拉取并归档往期全部官方 Team Update PDF。
 - `/watch_check [source_key]`（管理员）：立即强制检查当前会话订阅。
