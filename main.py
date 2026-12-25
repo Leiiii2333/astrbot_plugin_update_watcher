@@ -2888,19 +2888,45 @@ class UpdateWatcherPlugin(Star):
         event: AstrMessageEvent,
         source: str = "ftc",
         query: str = "",
+        from_version: str = "",
+        to_version: str = "",
     ) -> str:
-        """查询本地保存的 FTC/FRC 规则版本演变时间线、某期 TU 内容或某条规则编号（如 G101/R101）的历次修改。
+        """查询本地保存的 FTC/FRC 规则版本演变时间线、单期 TU 完整原文、指定规则编号（如 G101/R101）历次修改，或对比任意两个版本（如 TU7 到 TU8、TU7 到 TU10）之间的累计变动。
 
         Args:
             source(string): "ftc" 或 "frc"。
-            query(string): 可选规则编号（如 "G101"）或期次（如 "TU15"）；留空返回版本时间线。
+            query(string): 可选。单期查询如 "TU08" 或 "TU8"（返回该期完整原文）；规则编号如 "G101"/"R101"（检索历次变动；与 from_version/to_version 同传时可限定只看该规则在区间内的变动）；留空返回版本时间线。
+            from_version(string): 可选。跨版本对比的起始版本（如 "TU07"、"TU7"）。
+            to_version(string): 可选。跨版本对比的目标版本（如 "TU10"、"TU8"、"latest"）。
         """
         key = _normalize_rule_source_arg(source)
         if not key:
             return json.dumps({"ok": False, "error": "source 必须是 ftc 或 frc"}, ensure_ascii=False)
         q = (query or "").strip()
+        fv = (from_version or "").strip()
+        tv = (to_version or "").strip()
+
+        # 1) Cross-version comparison (e.g. TU7 -> TU8 or TU7 -> TU10)
+        if fv or tv:
+            if not fv or not tv:
+                return json.dumps(
+                    {"ok": False, "error": "跨版本对比需同时提供 from_version 和 to_version（例如 from_version='TU07', to_version='TU10'）。"},
+                    ensure_ascii=False,
+                )
+            res = self._rule_store.compare_versions(key, fv, tv, rule_filter=q)
+            return json.dumps(res, ensure_ascii=False, indent=2)
+
+        # 2) Single TU full-text read (e.g. query="TU8" / "TU08")
+        if q and re.fullmatch(r"(?:TU[-\s]*)?\d{1,3}", q, re.IGNORECASE):
+            single = self._rule_store.get_single_tu_detail(key, q)
+            if single is not None:
+                return json.dumps(single, ensure_ascii=False, indent=2)
+
+        # 3) Rule ID or keyword search across diffs & archived TUs
         if q:
             hits = self._rule_store.search_rule_history(key, q)
             return json.dumps({"ok": True, "source_key": key, "query": q, "hits": hits[:15]}, ensure_ascii=False, indent=2)
+
+        # 4) Default: version timeline
         timeline = self._rule_store.get_timeline(key)
         return json.dumps({"ok": True, "source_key": key, "timeline": timeline[:15]}, ensure_ascii=False, indent=2)

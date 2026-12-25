@@ -1453,6 +1453,55 @@ class V3FeaturesTest(BaseWatcherTest):
         self.assertEqual(len(self.context.llm_calls), 1)
         self.assertIn("FLOWER Pipes", self.context.sent[-1][1])
 
+    async def test_query_rule_history_single_tu_and_cross_version_compare(self) -> None:
+        instance, _ = await self.build(FakeFetcher([]))
+        rs = instance._rule_store
+        # Seed TU07..TU10 archives (mid-season backfill style, no full manual history for TU07..TU10)
+        rs.save_tu_archive("ftc_rules", "TU07", pdf_url="https://ex/tu-07", markdown="TU07 baseline note.")
+        rs.save_tu_archive("ftc_rules", "TU08", pdf_url="https://ex/tu-08", markdown="Team Update 08\nG101 Scoring changed to 12 pts.\n" + ("Detail " * 120))
+        rs.save_tu_archive("ftc_rules", "TU09", pdf_url="https://ex/tu-09", markdown="Team Update 09\nR101 Weight limit updated to 44 lbs.")
+        rs.save_tu_archive("ftc_rules", "TU10", pdf_url="https://ex/tu-10", markdown="Team Update 10\nT404 Field consistency clarification.")
+
+        ev = FakeEvent("query")
+        # 1) Single TU full-text read
+        raw_single = await instance.query_rule_history(ev, source="ftc", query="TU8")
+        single = json.loads(raw_single)
+        self.assertEqual(single["mode"], "single_tu")
+        self.assertEqual(single["version"], "TU08")
+        self.assertGreater(len(single["markdown"]), 600)
+
+        # 2) Adjacent TU7 -> TU8
+        r78 = json.loads(await instance.query_rule_history(ev, source="ftc", from_version="TU7", to_version="TU8"))
+        self.assertTrue(r78["ok"])
+        self.assertEqual(r78["mode"], "tu_range")
+        self.assertEqual(r78["included_versions"], ["TU08"])
+        self.assertEqual(r78["missing_versions"], [])
+
+        # 3) Multi-version TU7 -> TU10 (also swapped order TU10 -> TU7 + rule filter R101)
+        r710 = json.loads(await instance.query_rule_history(ev, source="ftc", from_version="TU10", to_version="TU7"))
+        self.assertTrue(r710["swapped"])
+        self.assertEqual(r710["included_versions"], ["TU08", "TU09", "TU10"])
+        self.assertEqual([e["version"] for e in r710["entries"]], ["TU08", "TU09", "TU10"])
+
+        r_filt = json.loads(await instance.query_rule_history(ev, source="ftc", query="R101", from_version="TU7", to_version="TU10"))
+        self.assertEqual([e["version"] for e in r_filt["entries"]], ["TU09"])
+        self.assertIn("44 lbs", r_filt["entries"][0]["markdown"])
+
+        # 4) Missing TU versions clearly reported (TU7 -> TU12)
+        r_miss = json.loads(await instance.query_rule_history(ev, source="ftc", from_version="TU7", to_version="TU12"))
+        self.assertEqual(r_miss["missing_versions"], ["TU11", "TU12"])
+        self.assertIn("/watch_backfill", r_miss["hint"])
+
+        # 5) Full manual diff mode when both history/TU14.md and history/TU15.md exist
+        m14 = rule_updates.RuleVersionMeta(source_key="ftc_rules", version="TU14", manual_url="https://ex/m14", source_format="html")
+        m15 = rule_updates.RuleVersionMeta(source_key="ftc_rules", version="TU15", manual_url="https://ex/m15", source_format="html")
+        rs.save_history_version("ftc_rules", "TU14", "1.1 Intro\nA\n1.2 Rules\nB\nR101 Weight 42 lbs.", m14)
+        rs.save_history_version("ftc_rules", "TU15", "1.1 Intro\nA\n1.2 Rules\nB\nR101 Weight 45 lbs.", m15)
+        r_diff = json.loads(await instance.query_rule_history(ev, source="ftc", from_version="TU14", to_version="TU15"))
+        self.assertEqual(r_diff["mode"], "manual_diff")
+        self.assertEqual(r_diff["counts"]["modified"], 1)
+        self.assertIn("45 lbs", r_diff["changes"][0]["new"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

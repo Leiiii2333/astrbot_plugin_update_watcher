@@ -619,6 +619,258 @@ class RuleVersionStore:
         hits.sort(key=lambda h: _tu_sort_key(str(h.get("sort_version") or "")), reverse=True)
         return hits[:40]
 
+    def _resolve_version_token(self, source_key: str, raw: str) -> tuple[str, int | None]:
+        """Normalize 'TU7'/'7'/'TU07'/'latest'/'current' into (label, numeric_tu_or_None)."""
+        token = (raw or "").strip()
+        if not token:
+            return "", None
+        if token.lower() in ("latest", "current", "newest", "最新", "当前"):
+            cur = self.get_current(source_key)
+            if cur is not None:
+                token = cur[0].version
+            else:
+                archives = self.list_tu_archives(source_key)
+                if archives:
+                    token = str(archives[0].get("version") or "")
+        m = re.fullmatch(r"(?:TU[-\s]*)?(\d{1,3})", token, re.IGNORECASE)
+        if m:
+            num = int(m.group(1))
+            return f"TU{num:02d}", num
+        return token, None
+
+    @staticmethod
+    def _extract_filtered_sections(markdown: str, rule_filter: str, max_chars: int = 3500) -> str:
+        """Keep paragraphs/windows matching rule_filter so AI sees focused context."""
+        if not rule_filter:
+            return markdown[:max_chars]
+        pat = re.compile(re.escape(rule_filter.strip()), re.IGNORECASE)
+        lines = (markdown or "").splitlines()
+        chunks: list[str] = []
+        used_idx: set[int] = set()
+        for idx, line in enumerate(lines):
+            if pat.search(line):
+                lo = max(0, idx - 2)
+                hi = min(len(lines), idx + 8)
+                if idx in used_idx:
+                    continue
+                for k in range(lo, hi):
+                    used_idx.add(k)
+                chunks.append("\n".join(lines[lo:hi]).strip())
+        joined = "\n---\n".join(c for c in chunks if c)
+        return joined[:max_chars]
+
+    def get_single_tu_detail(self, source_key: str, version: str, *, max_chars: int = 10000) -> dict[str, Any] | None:
+        """Return full archived Team Update text + metadata + matching diff for one TU."""
+        label, _num = self._resolve_version_token(source_key, version)
+        if not label:
+            return None
+        ar = self.get_tu_archive(source_key, label)
+        diffs = [d for d in self.list_diffs(source_key) if str(d.get("new_version") or "").upper() == label.upper()]
+        hist_file = self._dir(source_key) / "history" / f"{_safe_part(label)}.md"
+        if ar is None and not diffs and not hist_file.is_file():
+            return None
+        md = str((ar or {}).get("markdown") or "").strip()
+        truncated = len(md) > max_chars
+        return {
+            "ok": True,
+            "mode": "single_tu",
+            "source_key": source_key,
+            "version": label,
+            "has_tu_archive": ar is not None,
+            "pdf_url": str((ar or {}).get("pdf_url") or ""),
+            "rule_ids": list((ar or {}).get("rule_ids") or [])[:40],
+            "ai_summary": str((ar or {}).get("ai_summary") or ""),
+            "markdown": md[:max_chars],
+            "truncated": truncated,
+            "total_chars": len(md),
+            "has_full_manual_history": hist_file.is_file(),
+            "matching_diffs": [
+                {
+                    "from_version": d["old_version"],
+                    "to_version": d["new_version"],
+                    "counts": d["counts"],
+                    "total": d["total"],
+                }
+                for d in diffs[:3]
+            ],
+        }
+
+    def compare_versions(
+        self,
+        source_key: str,
+        from_version: str,
+        to_version: str,
+        *,
+        rule_filter: str = "",
+        max_chars: int = 12000,
+    ) -> dict[str, Any]:
+        """Compare any two TU versions via full manual diff (if both saved) or cumulative TU archives (from, to]."""
+        from_label, from_num = self._resolve_version_token(source_key, from_version)
+        to_label, to_num = self._resolve_version_token(source_key, to_version)
+        if not from_label or not to_label:
+            return {"ok": False, "error": "请提供有效的 from_version 与 to_version（如 TU07 和 TU10）。"}
+
+        swapped = False
+        if from_num is not None and to_num is not None and from_num > to_num:
+            from_label, to_label = to_label, from_label
+            from_num, to_num = to_num, from_num
+            swapped = True
+
+        if from_label.upper() == to_label.upper():
+            single = self.get_single_tu_detail(source_key, to_label, max_chars=max_chars)
+            if single is None:
+                return {
+                    "ok": False,
+                    "source_key": source_key,
+                    "from_version": from_label,
+                    "to_version": to_label,
+                    "error": f"本地未找到 {to_label} 的归档或历史手册，请联系管理员执行 /watch_backfill。",
+                }
+            single["note"] = "起始版本与目标版本相同，返回该期完整内容。"
+            return single
+
+        rf = (rule_filter or "").strip()
+        hist_dir = self._dir(source_key) / "history"
+        old_hist = hist_dir / f"{_safe_part(from_label)}.md"
+        new_hist = hist_dir / f"{_safe_part(to_label)}.md"
+
+        # Collect any archived TUs in (from_num, to_num] as either primary source or supplementary General notices.
+        expected_tus: list[str] = []
+        if from_num is not None and to_num is not None and (to_num - from_num) <= 50:
+            expected_tus = [f"TU{n:02d}" for n in range(from_num + 1, to_num + 1)]
+
+        # Strategy A: Both full manuals exist in history/ -> exact clause-level manual diff + supplementary TU notes.
+        if old_hist.is_file() and new_hist.is_file():
+            diff = compute_rule_diff(
+                old_hist.read_text(encoding="utf-8"),
+                new_hist.read_text(encoding="utf-8"),
+                max_excerpt_chars=800,
+            )
+            changes = diff.get("changes") or []
+            if rf:
+                rf_up = rf.upper()
+                changes = [
+                    ch for ch in changes
+                    if rf_up in f"{ch.get('key', '')} {ch.get('title', '')} {ch.get('old', '')} {ch.get('new', '')}".upper()
+                ]
+            packed_changes: list[dict[str, Any]] = []
+            used = 0
+            truncated = False
+            for ch in changes:
+                item = {
+                    "change": ch.get("change"),
+                    "title": ch.get("title") or ch.get("key"),
+                    "old": ch.get("old", ""),
+                    "new": ch.get("new", ""),
+                }
+                cost = len(item["old"]) + len(item["new"]) + len(str(item["title"])) + 40
+                if used + cost > max_chars and packed_changes:
+                    truncated = True
+                    break
+                packed_changes.append(item)
+                used += cost
+            supp_tus: list[dict[str, Any]] = []
+            for lbl in expected_tus:
+                ar = self.get_tu_archive(source_key, lbl)
+                if ar:
+                    md = str(ar.get("markdown") or "").strip()
+                    if rf and rf.lower() not in md.lower():
+                        continue
+                    supp_tus.append({
+                        "version": lbl,
+                        "pdf_url": str(ar.get("pdf_url") or ""),
+                        "ai_summary": str(ar.get("ai_summary") or ""),
+                        "excerpt": _excerpt(md, 600),
+                    })
+            return {
+                "ok": True,
+                "mode": "manual_diff",
+                "source_key": source_key,
+                "from_version": from_label,
+                "to_version": to_label,
+                "swapped": swapped,
+                "rule_filter": rf,
+                "counts": diff.get("counts") or {},
+                "matched_changes": len(changes),
+                "changes": packed_changes,
+                "truncated": truncated,
+                "supplementary_tus": supp_tus,
+            }
+
+        # Strategy B: Cumulative official Team Update archive texts over (from_num, to_num].
+        if not expected_tus:
+            return {
+                "ok": False,
+                "source_key": source_key,
+                "from_version": from_label,
+                "to_version": to_label,
+                "error": f"本地缺少 {from_label} 或 {to_label} 的完整手册，且版本号不是标准 TU 编号区间。",
+            }
+
+        included: list[str] = []
+        missing: list[str] = []
+        entries: list[dict[str, Any]] = []
+        remaining_budget = max_chars
+        truncated = False
+        omitted_due_to_budget: list[str] = []
+
+        for lbl in expected_tus:
+            ar = self.get_tu_archive(source_key, lbl)
+            if ar is None:
+                missing.append(lbl)
+                continue
+            included.append(lbl)
+            raw_md = str(ar.get("markdown") or "").strip()
+            body = self._extract_filtered_sections(raw_md, rf, max_chars=max(600, remaining_budget)) if rf else raw_md
+            if rf and not body:
+                continue
+            if remaining_budget <= 200 and entries:
+                truncated = True
+                omitted_due_to_budget.append(lbl)
+                continue
+            entry_trunc = len(body) > remaining_budget
+            slice_md = body[:remaining_budget] if entry_trunc else body
+            if entry_trunc:
+                truncated = True
+            remaining_budget = max(0, remaining_budget - len(slice_md))
+            entries.append({
+                "version": lbl,
+                "pdf_url": str(ar.get("pdf_url") or ""),
+                "rule_ids": list(ar.get("rule_ids") or [])[:30],
+                "ai_summary": str(ar.get("ai_summary") or ""),
+                "markdown": slice_md,
+                "truncated": entry_trunc,
+            })
+
+        hint_parts: list[str] = []
+        if missing:
+            hint_parts.append(
+                f"以下期次尚未归档到本地：{', '.join(missing)}。请如实告知用户缺失期次，勿编造内容；管理员可执行 /watch_backfill {'ftc' if source_key == FTC_RULES_KEY else 'frc'} 补齐。"
+            )
+        if omitted_due_to_budget:
+            hint_parts.append(
+                f"因单次返回长度限制，{', '.join(omitted_due_to_budget)} 正文未展开，可缩小区间分批查询。"
+            )
+        if rf and included and not entries:
+            hint_parts.append(f"在已归档的 {', '.join(included)} 中均未检索到与 `{rf}` 相关的修改记录。")
+
+        return {
+            "ok": bool(included),
+            "mode": "tu_range",
+            "source_key": source_key,
+            "from_version": from_label,
+            "to_version": to_label,
+            "swapped": swapped,
+            "rule_filter": rf,
+            "expected_versions": expected_tus,
+            "included_versions": included,
+            "missing_versions": missing,
+            "entries": entries,
+            "truncated": truncated,
+            "omitted_versions": omitted_due_to_budget,
+            "hint": " ".join(hint_parts),
+        }
+
 
 # ─── Official page adapters ────────────────────────────────────────────────
 
