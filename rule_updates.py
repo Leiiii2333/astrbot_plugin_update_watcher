@@ -308,6 +308,12 @@ class RuleVersionStore:
     def save_pending(self, source_key: str, raw: bytes, text: str, meta: RuleVersionMeta) -> None:
         self._write_slot(source_key, "pending", raw, text, meta)
 
+    def update_current_meta(self, source_key: str, meta: RuleVersionMeta) -> None:
+        """Update current.json metadata in place without rewriting raw/txt files."""
+        meta_path = self._file(source_key, "current", "json")
+        if meta_path.is_file():
+            _atomic_write(meta_path, json.dumps(meta.to_dict(), ensure_ascii=False, indent=1))
+
     def promote_pending(self, source_key: str) -> bool:
         pending = self._load_slot(source_key, "pending")
         if pending is None:
@@ -1013,6 +1019,9 @@ def normalize_rule_text(text: str) -> str:
         else:
             line = _norm_ws(raw_line)
             line = re.sub(r"\s+\d+\s+of\s+\d+\s*$", "", line, flags=re.I).strip()
+            # Strip inline PDF running-footer version stamps (e.g. "... Version: TU14").
+            line = re.sub(r"\bVersion\s*[:：]\s*(?:TU\s*\d+|\d+(?:\.\d+)*)\b", "", line, flags=re.I).strip()
+            line = _norm_ws(line)
         if not line:
             continue
         if _PAGE_FOOTER_RE.match(line) or _VERSION_LINE_RE.match(line) or _TOC_LINE_RE.search(line):
@@ -1085,6 +1094,28 @@ def _excerpt(text: str, limit: int = 900) -> str:
     return value if len(value) <= limit else value[:limit].rstrip() + "..."
 
 
+def _focused_diff_pair(old_text: str, new_text: str, limit: int = 1000) -> tuple[str, str]:
+    """Slice a modified block around the first actual character change instead of char 0."""
+    o = _norm_ws(old_text)
+    n = _norm_ws(new_text)
+    if len(o) <= limit and len(n) <= limit:
+        return o, n
+    idx = 0
+    end = min(len(o), len(n))
+    while idx < end and o[idx] == n[idx]:
+        idx += 1
+    lead = min(80, max(20, limit // 6))
+    start = max(0, idx - lead)
+    prefix = "..." if start > 0 else ""
+
+    def _window(s: str) -> str:
+        seg = s[start:start + limit].strip()
+        suffix = "..." if (start + limit) < len(s) else ""
+        return f"{prefix}{seg}{suffix}"
+
+    return _window(o), _window(n)
+
+
 def compute_rule_diff(old_text: str, new_text: str, *, max_excerpt_chars: int = 1000) -> dict[str, Any]:
     """Compare two rule manuals by section/rule blocks; fall back to paragraphs."""
     old_blocks = parse_rule_blocks(normalize_rule_text(old_text))
@@ -1098,7 +1129,8 @@ def compute_rule_diff(old_text: str, new_text: str, *, max_excerpt_chars: int = 
             if old is None:
                 changes.append({"change": "added", "key": block.key, "title": block.title, "old": "", "new": _excerpt(block.text, max_excerpt_chars)})
             elif old.text != block.text:
-                changes.append({"change": "modified", "key": block.key, "title": block.title, "old": _excerpt(old.text, max_excerpt_chars), "new": _excerpt(block.text, max_excerpt_chars)})
+                old_seg, new_seg = _focused_diff_pair(old.text, block.text, max_excerpt_chars)
+                changes.append({"change": "modified", "key": block.key, "title": block.title, "old": old_seg, "new": new_seg})
         for old in old_blocks:
             if old.key not in new_map:
                 changes.append({"change": "removed", "key": old.key, "title": old.title, "old": _excerpt(old.text, max_excerpt_chars), "new": ""})
@@ -1159,14 +1191,14 @@ def render_diff_markdown(
 
 
 RULE_DIFF_SUMMARY_SYSTEM_PROMPT = (
-    "你是面向机器人队伍社员和队员的严谨 FTC/FRC 规则变更分析助手。请严格只依据给定差异，用中文输出以下三部分：\n"
+    "你是面向机器人队伍社员和队员的严谨 FTC/FRC 规则变更分析助手。请严格只依据给定内容，用中文输出以下三部分：\n"
     "## 一句话重点\n"
     "- 用一句话说清本版对队伍影响最大的变动。\n"
     "## 分类变更要点\n"
-    "- 按影响类别分组（仅输出有变动的类别，例如：赛场与得分 / 机器人结构 / 裁判与判罚 / 赛事与奖项 / 其他条款），每条以 '- ' 开头，保留原规则编号（如 R101、G101），简明说明改了什么及对备赛的影响。\n"
+    "- 按影响类别分组（仅输出有变动的类别，例如：赛场与得分 / 机器人结构 / 裁判与判罚 / 赛事与奖项 / 通用公告），每条以 '- ' 开头，保留原规则编号（如 R101、G101、T404），简明说明改了什么及对备赛的影响。\n"
     "## 关键英文原文对照\n"
-    "- 最多列出 3 条最关键的新增或修改原文：`英文原文短句 → 中文释义`（英文必须忠实摘自给定差异）。\n"
-    "约束：不得编造差异中未出现的条款、数值或要求；不要输出寒暄或多余解释。"
+    "- 最多列出 3 条最关键的新增或修改原文：`英文原文短句 → 中文释义`（英文必须忠实摘自给定内容）。\n"
+    "约束：若提供了「官方当期 Team Update 原文」，请以其为首要权威信源（完整涵盖其中的 General 通用公告与条款删改），手册差异仅作补充参考并忽略纯页脚/排版噪音；不得编造未出现的条款、数值或要求；不要输出寒暄或多余解释。"
 )
 
 TU_ARCHIVE_SUMMARY_SYSTEM_PROMPT = (
@@ -1205,7 +1237,41 @@ def _classify_change(change: dict[str, Any]) -> str:
     return "其他条款"
 
 
-def deterministic_rule_summary(diff: dict[str, Any], source_label: str, old_version: str, new_version: str, *, limit: int = 8) -> str:
+def deterministic_rule_summary(
+    diff: dict[str, Any],
+    source_label: str,
+    old_version: str,
+    new_version: str,
+    *,
+    tu_text: str = "",
+    limit: int = 8,
+) -> str:
+    cleaned_tu = (tu_text or "").strip()
+    if cleaned_tu:
+        rules = extract_rule_ids(cleaned_tu, limit=12)
+        paras = [ln.strip() for ln in cleaned_tu.splitlines() if ln.strip()]
+        bullets: list[str] = []
+        buf: list[str] = []
+        for ln in paras:
+            buf.append(ln)
+            joined = " ".join(buf)
+            if len(joined) >= 160:
+                bullets.append(_excerpt(joined, 220))
+                buf = []
+                if len(bullets) >= 4:
+                    break
+        if buf and len(bullets) < 4:
+            bullets.append(_excerpt(" ".join(buf), 220))
+        lines = [
+            "## 一句话重点",
+            f"- {source_label} 更新至 {new_version}（涉及规则：{', '.join(rules) if rules else '通用公告/见官方 TU 原文'}）。",
+            "",
+            "## 官方 Team Update 摘录",
+        ]
+        for b in bullets:
+            lines.append(f"- {b}")
+        return "\n".join(lines)
+
     counts = diff.get("counts") or {}
     changes = diff.get("changes") or []
     lines = [
@@ -1222,6 +1288,11 @@ def deterministic_rule_summary(diff: dict[str, Any], source_label: str, old_vers
         for change in items:
             label = {"added": "新增", "modified": "修改", "removed": "删除"}.get(change.get("change"), change.get("change"))
             title = change.get("title") or change.get("key") or "条款"
+            if change.get("change") == "modified" and change.get("old") and change.get("new"):
+                old_seg, new_seg = _focused_diff_pair(change["old"], change["new"], 140)
+                if old_seg != new_seg:
+                    lines.append(f"- [{label}] {title}：{old_seg} → {new_seg}")
+                    continue
             snippet = _excerpt(change.get("new") or change.get("old") or "", 180)
             lines.append(f"- [{label}] {title}：{snippet}")
     if len(changes) > limit:
@@ -1229,26 +1300,49 @@ def deterministic_rule_summary(diff: dict[str, Any], source_label: str, old_vers
     return "\n".join(lines)
 
 
-def build_rule_diff_prompt(diff: dict[str, Any], source_label: str, old_version: str, new_version: str, *, max_chars: int = 14000) -> str:
+def build_rule_diff_prompt(
+    diff: dict[str, Any],
+    source_label: str,
+    old_version: str,
+    new_version: str,
+    *,
+    tu_text: str = "",
+    max_chars: int = 14000,
+) -> str:
     counts = diff.get("counts") or {}
     parts = [
         f"来源：{source_label}", f"旧版本：{old_version}", f"新版本：{new_version}",
-        f"差异统计：新增 {counts.get('added', 0)}，修改 {counts.get('modified', 0)}，删除 {counts.get('removed', 0)}",
-        "", "逐条差异（旧→新）：",
     ]
+    cleaned_tu = (tu_text or "").strip()
+    if cleaned_tu:
+        parts.extend([
+            "",
+            "【官方当期 Team Update 原文（首要权威信源）】",
+            cleaned_tu[:6500],
+        ])
+    changes = diff.get("changes") or []
+    if changes:
+        parts.extend([
+            "",
+            f"【手册条款级差异补充】新增 {counts.get('added', 0)}，修改 {counts.get('modified', 0)}，删除 {counts.get('removed', 0)}",
+        ])
     used = sum(len(p) for p in parts)
-    for index, change in enumerate(diff.get("changes") or [], 1):
+    for index, change in enumerate(changes, 1):
         title = change.get("title") or change.get("key")
         if change.get("key") and change.get("key") != title:
             title = f"{title} ({change.get('key')})"
         chunk = [f"[{index}] {change.get('change')} | {_classify_change(change)} | {title}"]
-        if change.get("old"):
+        if change.get("old") and change.get("new"):
+            old_seg, new_seg = _focused_diff_pair(change["old"], change["new"], 700)
+            chunk.append("旧：" + old_seg)
+            chunk.append("新：" + new_seg)
+        elif change.get("old"):
             chunk.append("旧：" + _excerpt(change["old"], 700))
-        if change.get("new"):
+        elif change.get("new"):
             chunk.append("新：" + _excerpt(change["new"], 700))
         text = "\n".join(chunk)
         if used + len(text) > max_chars:
-            parts.append(f"（其余 {len(diff.get('changes') or []) - index + 1} 条差异因长度省略，详见本地报告）")
+            parts.append(f"（其余 {len(changes) - index + 1} 条差异因长度省略，详见本地报告）")
             break
         parts.append(text + "\n")
         used += len(text) + 1
@@ -1263,14 +1357,15 @@ async def summarize_rule_diff(
     old_version: str,
     new_version: str,
     provider_id: str = "",
+    tu_text: str = "",
     timeout_seconds: float = 60.0,
 ) -> tuple[str, bool]:
-    """Ask the selected chat model to summarize a rule diff; always returns usable text."""
-    fallback = deterministic_rule_summary(diff, source_label, old_version, new_version)
+    """Ask the selected chat model to summarize a rule diff (preferring official TU text)."""
+    fallback = deterministic_rule_summary(diff, source_label, old_version, new_version, tu_text=tu_text)
     pid = (provider_id or "").strip()
     if not pid or not hasattr(context, "llm_generate"):
         return fallback, False
-    prompt = build_rule_diff_prompt(diff, source_label, old_version, new_version)
+    prompt = build_rule_diff_prompt(diff, source_label, old_version, new_version, tu_text=tu_text)
     try:
         resp = await asyncio.wait_for(
             context.llm_generate(chat_provider_id=pid, prompt=prompt, system_prompt=RULE_DIFF_SUMMARY_SYSTEM_PROMPT),

@@ -1406,6 +1406,53 @@ class V3FeaturesTest(BaseWatcherTest):
         self.assertIsNone(instance._rule_store.get_current("ftc_rules"))
         self.assertEqual(self.context.sent, [])
 
+    async def test_inline_version_noise_stripped_and_tu_first_watch_test_ai(self) -> None:
+        # 1) Inline PDF running footer "Version: TU14" vs "Version: TU15" must yield zero false diffs
+        old_txt = "1.2 FIRST Tech Challenge\nIntro paragraph Version: TU14\n1.3 Core Values\nText here Version: TU14\nR101 Weight is 42 lbs."
+        new_txt = "1.2 FIRST Tech Challenge\nIntro paragraph Version: TU15\n1.3 Core Values\nText here Version: TU15\nR101 Weight is 42 lbs."
+        diff_clean = rule_updates.compute_rule_diff(old_txt, new_txt)
+        self.assertFalse(diff_clean["has_changes"])
+
+        # 2) Long modified block must slice around actual diff, not char 0
+        prefix = "Unchanged lead text. " * 70
+        diff_long = rule_updates.compute_rule_diff(
+            f"1.1 Intro\nA\n1.2 Rules\nB\nR101 {prefix}Maximum weight is 42 lbs.",
+            f"1.1 Intro\nA\n1.2 Rules\nB\nR101 {prefix}Maximum weight is 45 lbs.",
+            max_excerpt_chars=220,
+        )
+        self.assertEqual(diff_long["counts"]["modified"], 1)
+        ch = diff_long["changes"][0]
+        self.assertIn("42 lbs", ch["old"])
+        self.assertIn("45 lbs", ch["new"])
+
+        # 3) /watch_test uses real AI summary with official TU archive text by default, and respects --no-ai
+        umo = "aiocqhttp:GroupMessage:100"
+        instance, _ = await self.build(FakeFetcher([]))
+        instance.config["enable_llm_summary"] = True
+        self.context.llm_response = "## 一句话重点\n- FLOWER 管由绿改黄，T404 补充场地一致性优先级。"
+        m15 = rule_updates.RuleVersionMeta(
+            source_key="ftc_rules", version="TU15",
+            manual_url="https://ftc-resources.firstinspires.org/ftc/game/cm-html",
+            source_format="html", tu_pdf_url="https://ftc-resources.firstinspires.org/ftc/game/tu-15",
+        )
+        instance._rule_store.save_current("ftc_rules", b"<html>v15</html>", "# 13\nT404 text", m15, keep_previous=False)
+        instance._rule_store.save_tu_archive(
+            "ftc_rules", "TU15",
+            pdf_url="https://ftc-resources.firstinspires.org/ftc/game/tu-15",
+            markdown="Team Update 15\nSwitch from Green to Yellow FLOWER Pipes.\nT404 consistency hierarchy.",
+        )
+
+        out_ai = await collect(instance.cmd_watch_test(FakeEvent("/watch_test ftc", umo=umo)))
+        self.assertIn("AI 摘要", out_ai[0])
+        self.assertEqual(len(self.context.llm_calls), 1)
+        self.assertIn("FLOWER Pipes", self.context.llm_calls[0]["prompt"])
+        self.assertIn("FLOWER 管由绿改黄", self.context.sent[-1][1])
+
+        out_no_ai = await collect(instance.cmd_watch_test(FakeEvent("/watch_test ftc --no-ai", umo=umo)))
+        self.assertIn("本地摘要", out_no_ai[0])
+        self.assertEqual(len(self.context.llm_calls), 1)
+        self.assertIn("FLOWER Pipes", self.context.sent[-1][1])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

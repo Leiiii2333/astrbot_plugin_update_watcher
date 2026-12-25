@@ -617,6 +617,7 @@ class UpdateWatcherPlugin(Star):
                 "not_modified": True,
                 "status_code": 304,
                 "manual_url": target_url,
+                "tu_pdf_url": tu_pdf_url,
                 "etag": resp.headers.get("etag", etag),
                 "last_modified": resp.headers.get("last-modified", lm),
             }
@@ -637,6 +638,7 @@ class UpdateWatcherPlugin(Star):
                 "not_modified": True,
                 "status_code": resp.status_code,
                 "manual_url": final_url,
+                "tu_pdf_url": tu_pdf_url,
                 "etag": resp.headers.get("etag", ""),
                 "last_modified": resp.headers.get("last-modified", ""),
             }
@@ -790,6 +792,48 @@ class UpdateWatcherPlugin(Star):
         )
         return await self._send_text(sub.umo, text)
 
+    async def _ensure_tu_archive_text(
+        self,
+        spec: RuleSourceSpec,
+        version: str,
+        tu_pdf_url: str,
+        *,
+        allow_fetch: bool = True,
+    ) -> str:
+        """Return official Team Update text from local archive, fetching the single TU PDF if needed."""
+        label = normalize_tu_label(version) if re.search(r"\d+", str(version or "")) else ""
+        if label:
+            cached = self._rule_store.get_tu_archive(spec.key, label)
+            if cached and str(cached.get("markdown") or "").strip():
+                return str(cached["markdown"]).strip()
+        if not allow_fetch or not label or not tu_pdf_url or not tu_pdf_url.startswith(("http://", "https://")):
+            return ""
+        try:
+            fetcher = self._get_fetcher()
+            if not hasattr(fetcher, "_request_get"):
+                return ""
+            resp = await fetcher._request_get(tu_pdf_url, max_bytes=8 * 1024 * 1024)
+            raw = resp.content
+            if not raw.startswith(b"%PDF-"):
+                return ""
+            text = await asyncio.to_thread(extract_pdf_text, raw)
+            normalized = normalize_rule_text(text)
+            if len(normalized.strip()) < 10:
+                return ""
+            self._rule_store.save_tu_archive(
+                spec.key,
+                label,
+                pdf_url=str(resp.url) or tu_pdf_url,
+                markdown=normalized,
+                from_combined=False,
+            )
+            return normalized
+        except SSRFBlockedError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[%s] 拉取当期 TU PDF 失败，回退手册差异 (%s %s: %s)", PLUGIN_NAME, spec.key, label, exc)
+            return ""
+
     async def _deliver_rule_pending(
         self,
         spec: RuleSourceSpec,
@@ -818,6 +862,7 @@ class UpdateWatcherPlugin(Star):
                 diff = {"counts": pending_meta.counts, "changes": []}
         except (OSError, ValueError):
             diff = {"counts": pending_meta.counts, "changes": []}
+        tu_text = await self._ensure_tu_archive_text(spec, pending_meta.version, pending_meta.tu_pdf_url)
         item_id = f"rule:{spec.key}:{pending_meta.from_version}->{pending_meta.version}"
         max_failures = _safe_int(self.config.get("max_failures_before_trip", 5), 5, minimum=1, maximum=20)
         all_complete = True
@@ -838,6 +883,7 @@ class UpdateWatcherPlugin(Star):
                     old_version=pending_meta.from_version or "?",
                     new_version=pending_meta.version,
                     provider_id=provider_id,
+                    tu_text=tu_text,
                 )
                 sent = await self._send_rule_bundle(sub, spec, pending_meta, summary_text, used_ai)
                 if not sent:
@@ -890,6 +936,9 @@ class UpdateWatcherPlugin(Star):
                 store.save_state(spec.key, last_checked_at=self._now(), last_error=err_msg[:500])
                 continue
             if candidate.get("not_modified"):
+                cand_tu = str(candidate.get("tu_pdf_url") or "").strip()
+                if current_meta is not None and cand_tu and not current_meta.tu_pdf_url:
+                    store.update_current_meta(spec.key, replace(current_meta, tu_pdf_url=cand_tu))
                 store.save_state(spec.key, last_checked_at=self._now(), last_status=candidate.get("status_code"), last_error="")
                 continue
             meta: RuleVersionMeta = candidate["meta"]
@@ -1199,7 +1248,7 @@ class UpdateWatcherPlugin(Star):
             if name and name not in ("lark", "feishu"):
                 return None
         lark_api = getattr(platform, "lark_api", None)
-        if lark_api is None or getattr(lark_api, "cardkit", None) is None or getattr(lark_api, "im", None) is None:
+        if lark_api is None or getattr(lark_api, "im", None) is None:
             return None
         return lark_api, message_type, session_id
 
@@ -1225,26 +1274,14 @@ class UpdateWatcherPlugin(Star):
     async def _send_lark_card(self, lark_info: tuple[Any, str, str], umo: str, card: dict[str, Any]) -> bool:
         lark_api, message_type, session_id = lark_info
         try:
-            from lark_oapi.api.cardkit.v1 import CreateCardRequest, CreateCardRequestBody
             from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
         except ImportError:
             logger.warning("[%s] lark_oapi 不可用，无法发送飞书卡片。", PLUGIN_NAME)
             return False
         try:
-            card_resp = await lark_api.cardkit.v1.card.acreate(
-                CreateCardRequest.builder()
-                .request_body(
-                    CreateCardRequestBody.builder()
-                    .type("card_json")
-                    .data(json.dumps(card, ensure_ascii=False))
-                    .build()
-                )
-                .build()
-            )
-            if not card_resp.success() or card_resp.data is None or not getattr(card_resp.data, "card_id", ""):
-                logger.warning("[%s] 飞书卡片创建失败 (%s): %s", PLUGIN_NAME, getattr(card_resp, "code", "?"), getattr(card_resp, "msg", ""))
-                return False
-            content = json.dumps({"type": "card", "data": {"card_id": card_resp.data.card_id}}, ensure_ascii=False)
+            # Send Card JSON 2.0 directly via im/v1/messages (msg_type="interactive")
+            # so no extra cardkit:card:write tenant scope is required.
+            content = json.dumps(card, ensure_ascii=False)
             is_group = "group" in str(message_type).lower()
             receive_id = session_id.split("%", 1)[1] if is_group and "%" in session_id else session_id
             send_resp = await lark_api.im.v1.message.acreate(
@@ -1870,16 +1907,32 @@ class UpdateWatcherPlugin(Star):
             spec = RULE_SOURCE_SPECS[sub.source_type]
             current = self._rule_store.get_current(spec.key)
             diffs = self._rule_store.list_diffs(spec.key)
+            meta = current[0] if current else None
+            tu_entry = (
+                self._rule_store.get_tu_archive(spec.key, normalize_tu_label(meta.version))
+                if (meta is not None and re.search(r"\d+", meta.version or ""))
+                else None
+            )
+            tu_md = str((tu_entry or {}).get("markdown") or "").strip()
+            cached_ai = str((tu_entry or {}).get("ai_summary") or "").strip()
+            used_ai = False
             if diffs:
                 d = diffs[0]
-                summary_text = deterministic_rule_summary(d, spec.label, d["old_version"], d["new_version"])
                 old_v, new_v, counts = d["old_version"], d["new_version"], d["counts"]
+                if cached_ai:
+                    summary_text, used_ai = cached_ai, bool((tu_entry or {}).get("used_ai"))
+                else:
+                    summary_text = deterministic_rule_summary(d, spec.label, old_v, new_v, tu_text=tu_md)
             elif current is not None:
-                old_v, new_v, counts = "基线", current[0].version, {"added": 0, "modified": 0, "removed": 0}
-                summary_text = f"当前本地基线为 {current[0].version}（{current[0].effective_format().upper()}），尚无新旧版本差异。"
+                old_v, new_v, counts = "基线", current[0].version, {}
+                if cached_ai:
+                    summary_text, used_ai = cached_ai, bool((tu_entry or {}).get("used_ai"))
+                elif tu_md:
+                    summary_text = deterministic_rule_summary({}, spec.label, old_v, new_v, tu_text=tu_md)
+                else:
+                    summary_text = f"当前本地基线为 {current[0].version}（{current[0].effective_format().upper()}），尚无新旧版本差异。"
             else:
                 return json_response({"ok": True, "empty": True, "card": None, "text": "", "message": "该规则源尚未建立本地基线。"})
-            meta = current[0] if current else None
             card = build_rule_update_card(
                 source_label=spec.label,
                 old_version=old_v,
@@ -1890,7 +1943,7 @@ class UpdateWatcherPlugin(Star):
                 tu_pdf_url=meta.tu_pdf_url if meta else "",
                 source_format=meta.effective_format() if meta else "",
                 template="green" if spec.key == FTC_RULES_KEY else "orange",
-                used_ai=False,
+                used_ai=used_ai,
             )
             text = build_rule_update_text(
                 source_label=spec.label,
@@ -1901,7 +1954,7 @@ class UpdateWatcherPlugin(Star):
                 manual_url=meta.manual_url if meta else spec.page_url,
                 tu_pdf_url=meta.tu_pdf_url if meta else "",
                 source_format=meta.effective_format() if meta else "",
-                used_ai=False,
+                used_ai=used_ai,
             )
             return json_response({"ok": True, "empty": False, "card": card, "text": text})
 
@@ -2430,11 +2483,15 @@ class UpdateWatcherPlugin(Star):
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("watch_test", alias={"watch_ping"})
     async def cmd_watch_test(self, event: AstrMessageEvent):
-        """（管理员）向当前会话发送无副作用测试卡片/文本，验证渲染与投递通道：/watch_test [ftc|frc|card|编号|名称]"""
+        """（管理员）向当前会话发送无副作用测试卡片/文本，验证 AI 摘要与渲染通道：/watch_test [ftc|frc|card|编号|名称] [--no-ai]"""
         if not self._initialized:
             await self.initialize()
         umo = event.unified_msg_origin
-        arg = _strip_cmd_prefix(event.get_message_str(), ("watch_test", "watch_ping"))
+        raw_arg = _strip_cmd_prefix(event.get_message_str(), ("watch_test", "watch_ping"))
+        tokens = raw_arg.split()
+        use_ai = not any(t.lower() in ("--no-ai", "no-ai") for t in tokens)
+        non_flags = [t for t in tokens if t.lower() not in ("--no-ai", "no-ai")]
+        arg = " ".join(non_flags).strip()
         low = arg.lower()
 
         target_rule_key = ""
@@ -2448,8 +2505,8 @@ class UpdateWatcherPlugin(Star):
             if target_sub is None:
                 yield event.plain_result(
                     f"未找到匹配的订阅 `{arg}`。\n"
-                    "用法：/watch_test [ftc|frc|card|订阅编号|名称]\n"
-                    "（发送测试推送验证飞书 Card 2.0 / 纯文本渲染，不写入基线或投递记录）"
+                    "用法：/watch_test [ftc|frc|card|订阅编号|名称] [--no-ai]\n"
+                    "（默认测试真实 AI 摘要与飞书 Card 2.0 / 纯文本渲染，不写入基线或投递记录）"
                 )
                 return
             if target_sub.source_type in RULE_SOURCE_KEYS:
@@ -2459,13 +2516,56 @@ class UpdateWatcherPlugin(Star):
             spec = RULE_SOURCE_SPECS[target_rule_key]
             current = self._rule_store.get_current(spec.key)
             diffs = self._rule_store.list_diffs(spec.key)
-            if diffs:
+            meta = current[0] if current else None
+            tu_text = ""
+            tu_entry = None
+            if meta is not None and re.search(r"\d+", meta.version or ""):
+                tu_entry = self._rule_store.get_tu_archive(spec.key, normalize_tu_label(meta.version))
+                tu_text = str((tu_entry or {}).get("markdown") or "").strip()
+
+            provider_id = (
+                await self._resolve_rule_provider_id(umo)
+                if (use_ai and bool(self.config.get("enable_llm_summary", True)))
+                else ""
+            )
+            used_ai = False
+            if tu_text:
+                if diffs:
+                    d = diffs[0]
+                    old_v, new_v, counts = d["old_version"], d["new_version"], d["counts"]
+                else:
+                    old_v = self._rule_store.get_previous(spec.key)[0].version if self._rule_store.get_previous(spec.key) else "上一版"
+                    new_v = meta.version if meta else "当前版"
+                    counts = {}
+                    d = {"counts": {}, "changes": []}
+                if provider_id:
+                    summary_text, used_ai = await summarize_rule_diff(
+                        self.context,
+                        d if diffs else {"counts": {}, "changes": []},
+                        source_label=spec.label,
+                        old_version=old_v,
+                        new_version=new_v,
+                        provider_id=provider_id,
+                        tu_text=tu_text,
+                    )
+                else:
+                    summary_text = deterministic_rule_summary(d, spec.label, old_v, new_v, tu_text=tu_text)
+            elif diffs:
                 d = diffs[0]
                 old_v, new_v, counts = d["old_version"], d["new_version"], d["counts"]
-                summary_text = deterministic_rule_summary(d, spec.label, old_v, new_v)
+                if provider_id:
+                    summary_text, used_ai = await summarize_rule_diff(
+                        self.context, d,
+                        source_label=spec.label,
+                        old_version=old_v,
+                        new_version=new_v,
+                        provider_id=provider_id,
+                    )
+                else:
+                    summary_text = deterministic_rule_summary(d, spec.label, old_v, new_v)
             elif current is not None:
                 old_v, new_v = "基线", current[0].version
-                counts = {"added": 0, "modified": 0, "removed": 0}
+                counts = {}
                 summary_text = (
                     f"## 一句话重点\n- [测试推送] 当前本地基线为 {current[0].version}（{current[0].effective_format().upper()}），"
                     "用于验证卡片排版与双按钮链接。\n\n"
@@ -2480,9 +2580,8 @@ class UpdateWatcherPlugin(Star):
                     "- **机器人结构**：示例条目 R101 重量/尺寸检录说明。\n\n"
                     "## 关键英文原文对照\n- `Sample Team Update verification clause.` → 示例测试条款（非真实规则变动）。"
                 )
-            meta = current[0] if current else None
             manual_url = (meta.manual_url if meta else "") or spec.page_url
-            tu_pdf_url = (meta.tu_pdf_url if meta else "") or spec.page_url
+            tu_pdf_url = (meta.tu_pdf_url if meta else "") or (str((tu_entry or {}).get("pdf_url") or "")) or spec.page_url
             fmt = (meta.effective_format() if meta else "") or "html"
             test_label = f"[测试推送] {spec.label}"
             template = "green" if spec.key == FTC_RULES_KEY else "orange"
@@ -2496,7 +2595,7 @@ class UpdateWatcherPlugin(Star):
                 tu_pdf_url=tu_pdf_url,
                 source_format=fmt,
                 template=template,
-                used_ai=False,
+                used_ai=used_ai,
             )
             text = build_rule_update_text(
                 source_label=test_label,
@@ -2507,13 +2606,14 @@ class UpdateWatcherPlugin(Star):
                 manual_url=manual_url,
                 tu_pdf_url=tu_pdf_url,
                 source_format=fmt,
-                used_ai=False,
+                used_ai=used_ai,
             )
             ok, channel = await self._send_card_or_text_diagnostic(umo, card=card, text=text)
+            ai_tag = "AI 摘要" if used_ai else "本地摘要"
             if ok:
                 yield event.plain_result(
                     f"测试推送已发送：{spec.label} ({old_v} → {new_v})\n"
-                    f"通道：{channel} | 说明：未写入基线、已读或投递历史。"
+                    f"通道：{channel} | 摘要：{ai_tag} | 说明：未写入基线、已读或投递历史。"
                 )
             else:
                 yield event.plain_result(f"测试推送失败（{channel}），请检查机器人发消息权限或 /watch_status。")

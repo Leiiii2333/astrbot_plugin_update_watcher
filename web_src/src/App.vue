@@ -438,7 +438,7 @@ onBeforeUnmount(() => offContext());
                     <div class="d-flex flex-wrap ga-2 mb-3">
                       <v-chip size="small" variant="tonal" color="primary">当前版：{{ rs.current_version || '尚无基线' }}</v-chip>
                       <v-chip size="small" variant="tonal">上一版：{{ rs.previous_version || '无' }}</v-chip>
-                      <v-chip size="small" variant="tonal" color="secondary">差异 {{ rs.diff_count || 0 }} · 往期 TU {{ rs.tu_archive_count || 0 }}</v-chip>
+                      <v-chip size="small" variant="tonal" color="secondary">差异 {{ rs.diff_count || 0 }} 份 · 已归档 {{ rs.tu_archive_count || 0 }} 期</v-chip>
                       <v-chip v-if="rs.pending_version" size="small" variant="tonal" color="warning">待投递：{{ rs.pending_from_version }} → {{ rs.pending_version }}</v-chip>
                     </div>
                     <div class="d-flex flex-wrap ga-2 mb-2">
@@ -689,7 +689,7 @@ onBeforeUnmount(() => offContext());
                     <div v-if="el.tag === 'img'" class="text-caption text-medium-emphasis mb-2">🖼 封面图（img_key: {{ el.img_key }}）</div>
                     <div v-else-if="el.tag === 'markdown'" class="preview-markdown mb-3">{{ el.content }}</div>
                     <div v-else-if="el.tag === 'column_set'" class="d-flex flex-wrap ga-2 mb-2">
-                      <v-btn v-for="(btn, bidx) in buttonColumns(el)" :key="bidx" size="small" :color="btn.type === 'primary' ? 'primary' : 'secondary'" :variant="btn.type === 'primary' ? 'flat' : 'tonal'" :href="btn.behaviors?.[0]?.default_url" target="_blank" rel="noopener noreferrer">{{ btn.text?.content }}</v-btn>
+                      <v-btn v-for="(btn, bidx) in buttonColumns(el)" :key="bidx" size="small" class="text-none" :color="btn.type === 'primary' ? 'primary' : 'secondary'" :variant="btn.type === 'primary' ? 'flat' : 'tonal'" :href="btn.behaviors?.[0]?.default_url" target="_blank" rel="noopener noreferrer">{{ btn.text?.content }}</v-btn>
                     </div>
                   </template>
                 </div>

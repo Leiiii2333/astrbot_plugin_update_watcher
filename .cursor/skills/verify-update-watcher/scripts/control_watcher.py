@@ -220,13 +220,14 @@ async def _run_server(args: argparse.Namespace) -> None:
                     cobj = json.loads(raw_content)
                 except ValueError:
                     cobj = {}
-                cid = (cobj.get("data") or {}).get("card_id", "")
+                cid = (cobj.get("data") or {}).get("card_id", "") if isinstance(cobj, dict) else ""
+                card_payload = self._pending_cards.get(cid, {}) if cid else (cobj if isinstance(cobj, dict) else {})
                 self._sink.append({
                     "receive_id_masked": _mask_ids(str(receive_id)),
-                    "card_id": cid,
-                    "card": self._pending_cards.get(cid, {}),
+                    "card_id": cid or "direct_interactive",
+                    "card": card_payload,
                 })
-                return _MockLarkResp(cid)
+                return _MockLarkResp(cid or "direct_interactive")
 
             self.lark_api = types.SimpleNamespace(
                 cardkit=types.SimpleNamespace(v1=types.SimpleNamespace(card=types.SimpleNamespace(acreate=card_acreate))),
@@ -791,7 +792,7 @@ def cmd_db(args: argparse.Namespace) -> int:
     rv_root = pdir / "rule_versions"
     for key in ("ftc_rules", "frc_rules"):
         kd = rv_root / key
-        cur_meta = kd / "current_meta.json"
+        cur_meta = kd / "current.json"
         meta_obj = json.loads(cur_meta.read_text(encoding="utf-8")) if cur_meta.is_file() else None
         rules[key] = {
             "current_version": meta_obj.get("version") if meta_obj else "",
