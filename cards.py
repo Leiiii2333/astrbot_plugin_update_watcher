@@ -1,4 +1,4 @@
-"""Feishu Card JSON 2.0 builders and plain-text fallbacks for update digests."""
+"""Feishu Card JSON 2.0 builders and plain-text fallbacks for update digests and rule diffs."""
 
 from __future__ import annotations
 
@@ -10,12 +10,14 @@ from .summarizer import SummaryResult
 
 
 def extract_tu_badge(item: FeedItem) -> str:
-    """Return an FTC ``TU NN`` badge label when the item is a Team Update."""
+    """Return a badge label for Team Updates or GitHub Release tags."""
     haystack = f"{item.title} {item.url}"
     match = re.search(r"(?:/tu-|Team\s+Update\s*|\bTU[-\s]*)(\d+)", haystack, re.IGNORECASE)
-    if not match:
-        return ""
-    return f"TU {int(match.group(1)):02d}"
+    if match:
+        return f"TU {int(match.group(1)):02d}"
+    if item.category == "github_releases" and item.version:
+        return item.version[:24]
+    return ""
 
 
 def template_for_item(item: FeedItem) -> str:
@@ -25,6 +27,10 @@ def template_for_item(item: FeedItem) -> str:
         return "indigo"
     if item.category == "webpage":
         return "green"
+    if item.category == "github_releases":
+        return "violet"
+    if item.category == "json_feed":
+        return "wathet"
     return "blue"
 
 
@@ -53,12 +59,12 @@ def _cover_element(cover_image_key: str) -> dict[str, Any] | None:
     }
 
 
-def _original_button(url: str, label: str = "查看原文") -> dict[str, Any] | None:
+def _original_button(url: str, label: str = "查看原文", *, btn_type: str = "primary") -> dict[str, Any] | None:
     if not url or not url.startswith(("http://", "https://")):
         return None
     return {
         "tag": "button",
-        "type": "primary",
+        "type": btn_type,
         "text": {"tag": "plain_text", "content": label},
         "behaviors": [{"type": "open_url", "default_url": url}],
     }
@@ -109,12 +115,13 @@ def build_digest_card(
     source_name: str = "",
     remaining: int = 0,
     cover_image_key: str = "",
+    title_suffix: str = "更新摘要",
 ) -> dict[str, Any]:
     """Build one Feishu Card JSON 2.0 digest containing multiple updates."""
     title = source_name or (rows[0][0].source_key if rows else "更新通知")
     header: dict[str, Any] = {
-        "title": {"tag": "plain_text", "content": f"{title} · 更新摘要（{len(rows)} 条）"},
-        "template": "blue",
+        "title": {"tag": "plain_text", "content": f"{title} · {title_suffix}（{len(rows)} 条）"},
+        "template": template_for_item(rows[0][0]) if rows else "blue",
     }
     elements: list[dict[str, Any]] = []
     cover = _cover_element(cover_image_key)
@@ -167,31 +174,53 @@ def build_rule_update_card(
     summary_text: str,
     counts: dict[str, Any],
     manual_url: str = "",
+    tu_pdf_url: str = "",
+    source_format: str = "",
     template: str = "blue",
     used_ai: bool = True,
 ) -> dict[str, Any]:
-    """Feishu Card JSON 2.0 notification for a comparable FTC/FRC manual update."""
+    """Member-friendly Feishu Card JSON 2.0 notification with dual official links."""
     added = int(counts.get("added") or 0)
     modified = int(counts.get("modified") or 0)
     removed = int(counts.get("removed") or 0)
+    tags: list[dict[str, Any]] = [
+        {"tag": "text_tag", "text": {"tag": "plain_text", "content": f"+{added} 新增"}, "color": "green"},
+        {"tag": "text_tag", "text": {"tag": "plain_text", "content": f"{modified} 修改"}, "color": "blue"},
+        {"tag": "text_tag", "text": {"tag": "plain_text", "content": f"{removed} 删除"}, "color": "red"},
+    ]
+    fmt = (source_format or "").strip().upper()
+    if fmt in ("HTML", "PDF"):
+        tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": fmt}, "color": "turquoise"})
+
     header: dict[str, Any] = {
         "title": {"tag": "plain_text", "content": f"{source_label} · 规则更新"},
         "subtitle": {"tag": "plain_text", "content": f"{old_version} → {new_version}"},
         "template": template,
-        "text_tag_list": [
-            {"tag": "text_tag", "text": {"tag": "plain_text", "content": f"+{added} 新增"}, "color": "green"},
-            {"tag": "text_tag", "text": {"tag": "plain_text", "content": f"{modified} 修改"}, "color": "blue"},
-            {"tag": "text_tag", "text": {"tag": "plain_text", "content": f"{removed} 删除"}, "color": "red"},
-        ],
+        "text_tag_list": tags,
     }
     body = (summary_text or "").strip()[:5000]
     if not used_ai:
-        body = "（AI 摘要暂不可用，以下为本地确定性摘要）\n" + body
+        body = "（AI 摘要暂不可用，以下为本地分类摘要）\n" + body
     elements: list[dict[str, Any]] = [
         {"tag": "markdown", "content": body},
     ]
-    if manual_url and manual_url.startswith(("http://", "https://")):
-        elements.append({"tag": "column_set", "flex_mode": "flow", "columns": [{"tag": "column", "width": "auto", "elements": [{"tag": "button", "type": "primary", "text": {"tag": "plain_text", "content": "查看新版规则"}, "behaviors": [{"type": "open_url", "default_url": manual_url}]}]}]})
+
+    btn_columns: list[dict[str, Any]] = []
+    manual_label = f"查看新版手册 ({fmt})" if fmt in ("HTML", "PDF") else "查看新版手册"
+    btn_manual = _original_button(manual_url, label=manual_label, btn_type="primary")
+    if btn_manual is not None:
+        btn_columns.append({"tag": "column", "width": "auto", "elements": [btn_manual]})
+    btn_tu = _original_button(tu_pdf_url, label="当期官方 Team Update PDF", btn_type="default")
+    if btn_tu is not None:
+        btn_columns.append({"tag": "column", "width": "auto", "elements": [btn_tu]})
+    if btn_columns:
+        elements.append({
+            "tag": "column_set",
+            "flex_mode": "flow",
+            "horizontal_spacing": "8px",
+            "columns": btn_columns,
+        })
+
     return {
         "schema": "2.0",
         "config": {"update_multi": True, "width_mode": "fill"},
@@ -208,15 +237,22 @@ def build_rule_update_text(
     summary_text: str,
     counts: dict[str, Any],
     manual_url: str = "",
+    tu_pdf_url: str = "",
+    source_format: str = "",
     used_ai: bool = True,
 ) -> str:
+    fmt_tag = f" [{source_format.upper()}]" if source_format else ""
     lines = [
-        f"【规则更新】{source_label} {old_version} → {new_version}",
+        f"【规则更新】{source_label}{fmt_tag} {old_version} → {new_version}",
         f"新增 {counts.get('added', 0)} 条 | 修改 {counts.get('modified', 0)} 条 | 删除 {counts.get('removed', 0)} 条",
     ]
     if not used_ai:
-        lines.append("（AI 摘要暂不可用，以下为本地确定性摘要）")
-    lines.append(""); lines.append((summary_text or "").strip())
+        lines.append("（AI 摘要暂不可用，以下为本地分类摘要）")
+    lines.append("")
+    lines.append((summary_text or "").strip())
     if manual_url:
-        lines.append(""); lines.append(f"新版规则：{manual_url}")
+        lines.append("")
+        lines.append(f"新版手册：{manual_url}")
+    if tu_pdf_url:
+        lines.append(f"官方 Team Update PDF：{tu_pdf_url}")
     return "\n".join(lines)

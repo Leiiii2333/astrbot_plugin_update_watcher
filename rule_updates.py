@@ -1,23 +1,23 @@
-"""FTC/FRC rule-version polling, local version cache, and clause-level diffs."""
+"""FTC/FRC HTML-first rule polling, Markdown extraction, history timeline, and TU backfill."""
 
 from __future__ import annotations
 
 import asyncio
+import codecs
 import difflib
 import hashlib
 import io
 import json
 import logging
 import re
-import shutil
 import time
 import unicodedata
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment, Tag
 
 try:
     from pypdf import PdfReader  # type: ignore[import-untyped]
@@ -48,6 +48,18 @@ RULE_SOURCE_SPECS: dict[str, RuleSourceSpec] = {
 
 
 @dataclass(slots=True)
+class ManualDiscovery:
+    """Discovered manual URLs and official Team Update PDF archive metadata."""
+
+    html_url: str = ""
+    pdf_url: str = ""
+    version_hint: str = ""
+    tu_pdf_url: str = ""
+    tu_links: list[tuple[str, str]] = field(default_factory=list)
+    combined_tu_url: str = ""
+
+
+@dataclass(slots=True)
 class RuleVersionMeta:
     source_key: str
     version: str
@@ -63,6 +75,8 @@ class RuleVersionMeta:
     diff_json: str = ""
     diff_markdown: str = ""
     counts: dict[str, int] = field(default_factory=dict)
+    source_format: str = ""
+    tu_pdf_url: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RuleVersionMeta":
@@ -71,7 +85,11 @@ class RuleVersionMeta:
         fields["source_key"] = str(fields.get("source_key") or "")
         fields["version"] = str(fields.get("version") or "")
         fields["manual_url"] = str(fields.get("manual_url") or "")
-        for key in ("etag", "last_modified", "sha256", "normalized_sha256", "source_page_url", "title", "from_version", "diff_json", "diff_markdown"):
+        for key in (
+            "etag", "last_modified", "sha256", "normalized_sha256",
+            "source_page_url", "title", "from_version", "diff_json",
+            "diff_markdown", "source_format", "tu_pdf_url",
+        ):
             fields[key] = str(fields.get(key) or "")
         counts = fields.get("counts")
         fields["counts"] = {str(k): int(v) for k, v in counts.items()} if isinstance(counts, dict) else {}
@@ -80,6 +98,16 @@ class RuleVersionMeta:
         except (TypeError, ValueError):
             fields["fetched_at"] = 0.0
         return cls(**fields)
+
+    def effective_format(self) -> str:
+        """Return ``'html'`` or ``'pdf'``; legacy v2.0.0 baselines without format default to ``'pdf'``."""
+        fmt = (self.source_format or "").strip().lower()
+        if fmt in ("html", "pdf"):
+            return fmt
+        low_url = (self.manual_url or "").lower().split("?", 1)[0]
+        if low_url.endswith((".htm", ".html")) or "cm-html" in low_url:
+            return "html"
+        return "pdf"
 
 
 def _sha256(data: bytes | str) -> str:
@@ -106,8 +134,43 @@ def _safe_part(value: str) -> str:
     return cleaned[:80] or "unknown"
 
 
+def _tu_sort_key(version: str) -> tuple[int, str]:
+    m = re.search(r"TU\s*0*(\d+)", str(version or ""), re.I)
+    if m:
+        return (int(m.group(1)), str(version))
+    return (-1, str(version))
+
+
+def normalize_tu_label(num_or_label: int | str) -> str:
+    if isinstance(num_or_label, int):
+        return f"TU{num_or_label:02d}"
+    m = re.search(r"(\d+)", str(num_or_label or ""))
+    if m:
+        return f"TU{int(m.group(1)):02d}"
+    return str(num_or_label or "UNKNOWN").strip().upper()
+
+
+_RULE_ID_SCAN_RE = re.compile(r"\b([A-Z]\d{3})\b")
+
+
+def extract_rule_ids(text: str, *, limit: int = 120) -> list[str]:
+    """Extract unique sorted FTC/FRC rule IDs (e.g. G101, R101, E102, A203) from text."""
+    seen: set[str] = set()
+    found: list[str] = []
+    for match in _RULE_ID_SCAN_RE.finditer(text or ""):
+        rid = match.group(1)
+        if rid in seen:
+            continue
+        seen.add(rid)
+        found.append(rid)
+        if len(found) >= limit:
+            break
+    found.sort()
+    return found
+
+
 class RuleVersionStore:
-    """Filesystem store keeping exactly current/previous copies plus diffs."""
+    """Filesystem store keeping current/previous raw copies plus long-term Markdown history, diffs, and TU archives."""
 
     SLOTS = ("current", "previous", "pending")
 
@@ -119,6 +182,12 @@ class RuleVersionStore:
 
     def _file(self, source_key: str, slot: str, suffix: str) -> Path:
         return self._dir(source_key) / f"{slot}.{suffix}"
+
+    def _history_dir(self, source_key: str) -> Path:
+        return self._dir(source_key) / "history"
+
+    def _tu_archive_dir(self, source_key: str) -> Path:
+        return self._dir(source_key) / "tu_archive"
 
     def _read_meta(self, source_key: str, slot: str) -> RuleVersionMeta | None:
         meta_path = self._file(source_key, slot, "json")
@@ -181,15 +250,59 @@ class RuleVersionStore:
             except OSError:
                 pass
 
+    def save_history_version(self, source_key: str, version: str, text: str, meta: RuleVersionMeta) -> Path:
+        """Persist lightweight normalized Markdown text for long-term season history."""
+        hist_dir = self._history_dir(source_key)
+        md_path = hist_dir / f"{_safe_part(version)}.md"
+        meta_path = hist_dir / f"{_safe_part(version)}.json"
+        _atomic_write(md_path, text)
+        _atomic_write(
+            meta_path,
+            json.dumps(
+                {
+                    "version": version,
+                    "source_format": meta.effective_format(),
+                    "manual_url": meta.manual_url,
+                    "tu_pdf_url": meta.tu_pdf_url,
+                    "fetched_at": meta.fetched_at or time.time(),
+                    "normalized_sha256": meta.normalized_sha256,
+                },
+                ensure_ascii=False,
+                indent=1,
+            ),
+        )
+        return md_path
+
+    def list_history_versions(self, source_key: str) -> list[dict[str, Any]]:
+        hist_dir = self._history_dir(source_key)
+        if not hist_dir.is_dir():
+            return []
+        rows: list[dict[str, Any]] = []
+        for md_file in sorted(hist_dir.glob("*.md")):
+            ver = md_file.stem
+            meta_file = md_file.with_suffix(".json")
+            info: dict[str, Any] = {"version": ver, "source_format": "", "fetched_at": md_file.stat().st_mtime}
+            if meta_file.is_file():
+                try:
+                    parsed = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        info.update(parsed)
+                except (OSError, ValueError):
+                    pass
+            rows.append(info)
+        rows.sort(key=lambda r: (_tu_sort_key(str(r.get("version") or "")), float(r.get("fetched_at") or 0.0)), reverse=True)
+        return rows
+
     def save_current(
         self, source_key: str, raw: bytes, text: str, meta: RuleVersionMeta, *, keep_previous: bool = True
     ) -> None:
-        """Atomically replace current; optionally move the old current to previous."""
+        """Atomically replace current; optionally move old current to previous; archive lightweight Markdown."""
         if keep_previous and self._load_slot(source_key, "current") is not None:
             old = self._read_meta(source_key, "current")
             if old is None or old.version != meta.version:
                 self._copy_slot(source_key, "current", "previous")
         self._write_slot(source_key, "current", raw, text, meta)
+        self.save_history_version(source_key, meta.version, text, meta)
         self._clear_slot(source_key, "pending")
 
     def save_pending(self, source_key: str, raw: bytes, text: str, meta: RuleVersionMeta) -> None:
@@ -203,13 +316,13 @@ class RuleVersionStore:
         current = self.get_current(source_key)
         if current is not None and current[0].version != meta.version:
             self._copy_slot(source_key, "current", "previous")
-        # promote by copying pending bytes/text; then clear pending
         try:
             raw = self._file(source_key, "pending", "raw").read_bytes()
             text = self._file(source_key, "pending", "txt").read_text(encoding="utf-8")
         except OSError:
             return False
         self._write_slot(source_key, "current", raw, text, meta)
+        self.save_history_version(source_key, meta.version, text, meta)
         self._clear_slot(source_key, "pending")
         return True
 
@@ -221,11 +334,18 @@ class RuleVersionStore:
         base = f"{_safe_part(old_version)}_to_{_safe_part(new_version)}"
         json_path = diff_dir / (base + ".json")
         md_path = diff_dir / (base + ".md")
-        _atomic_write(json_path, json.dumps(diff, ensure_ascii=False, indent=1))
+        payload = {
+            **diff,
+            "source_key": source_key,
+            "old_version": old_version,
+            "new_version": new_version,
+            "saved_at": time.time(),
+        }
+        _atomic_write(json_path, json.dumps(payload, ensure_ascii=False, indent=1))
         _atomic_write(md_path, report_md)
         try:
             files = sorted(diff_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-            for old in files[50:]:
+            for old in files[200:]:
                 old.unlink(missing_ok=True)
                 old.with_suffix(".md").unlink(missing_ok=True)
         except OSError:
@@ -242,9 +362,18 @@ class RuleVersionStore:
             return {"last_checked_at": None, "last_error": "", "last_status": None}
         return data if isinstance(data, dict) else {"last_checked_at": None, "last_error": "", "last_status": None}
 
-    def get_latest_diff_markdown(self, source_key: str) -> dict[str, str] | None:
-        """Return the newest saved diff report for the console."""
+    def get_latest_diff_markdown(self, source_key: str, *, filename: str = "") -> dict[str, str] | None:
+        """Return the newest (or named) saved diff report for the console."""
         diff_dir = self._dir(source_key) / "diffs"
+        if filename:
+            safe = Path(filename).name
+            target = diff_dir / safe
+            if target.is_file() and target.suffix == ".md":
+                try:
+                    return {"filename": target.name, "markdown": target.read_text(encoding="utf-8")}
+                except OSError:
+                    return None
+            return None
         try:
             files = sorted(diff_dir.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
         except OSError:
@@ -262,85 +391,569 @@ class RuleVersionStore:
         state.update(updates)
         _atomic_write(self._file(source_key, "state", "json"), json.dumps(state, ensure_ascii=False, indent=1))
 
+    # ---- Historical TU PDF archive ----
+
+    def _tu_paths(self, source_key: str, tu_version: str) -> tuple[Path, Path]:
+        base = _safe_part(normalize_tu_label(tu_version))
+        tdir = self._tu_archive_dir(source_key)
+        return tdir / f"{base}.json", tdir / f"{base}.md"
+
+    def has_tu_archive(self, source_key: str, tu_version: str) -> bool:
+        json_path, md_path = self._tu_paths(source_key, tu_version)
+        return json_path.is_file() and md_path.is_file()
+
+    def save_tu_archive(
+        self,
+        source_key: str,
+        tu_version: str,
+        *,
+        pdf_url: str,
+        markdown: str,
+        rule_ids: list[str] | None = None,
+        ai_summary: str = "",
+        used_ai: bool = False,
+        from_combined: bool = False,
+    ) -> dict[str, Any]:
+        label = normalize_tu_label(tu_version)
+        json_path, md_path = self._tu_paths(source_key, label)
+        extracted_rules = rule_ids if rule_ids is not None else extract_rule_ids(markdown)
+        record = {
+            "source_key": source_key,
+            "version": label,
+            "pdf_url": pdf_url,
+            "rule_ids": extracted_rules,
+            "char_count": len(markdown),
+            "ai_summary": ai_summary,
+            "used_ai": bool(used_ai),
+            "from_combined": bool(from_combined),
+            "archived_at": time.time(),
+            "excerpt": _excerpt(markdown, 260),
+        }
+        _atomic_write(md_path, markdown)
+        _atomic_write(json_path, json.dumps(record, ensure_ascii=False, indent=1))
+        return record
+
+    def get_tu_archive(self, source_key: str, tu_version: str) -> dict[str, Any] | None:
+        json_path, md_path = self._tu_paths(source_key, tu_version)
+        if not json_path.is_file():
+            return None
+        try:
+            meta = json.loads(json_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(meta, dict):
+            return None
+        markdown = ""
+        if md_path.is_file():
+            try:
+                markdown = md_path.read_text(encoding="utf-8")
+            except OSError:
+                markdown = ""
+        return {**meta, "markdown": markdown}
+
+    def update_tu_archive_summary(self, source_key: str, tu_version: str, summary: str, *, used_ai: bool = True) -> dict[str, Any] | None:
+        existing = self.get_tu_archive(source_key, tu_version)
+        if existing is None:
+            return None
+        json_path, _md_path = self._tu_paths(source_key, tu_version)
+        record = {k: v for k, v in existing.items() if k != "markdown"}
+        record["ai_summary"] = (summary or "").strip()
+        record["used_ai"] = bool(used_ai)
+        record["analyzed_at"] = time.time()
+        _atomic_write(json_path, json.dumps(record, ensure_ascii=False, indent=1))
+        return record
+
+    def list_tu_archives(self, source_key: str) -> list[dict[str, Any]]:
+        tdir = self._tu_archive_dir(source_key)
+        if not tdir.is_dir():
+            return []
+        rows: list[dict[str, Any]] = []
+        for path in tdir.glob("*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict):
+                rows.append(data)
+        rows.sort(key=lambda r: _tu_sort_key(str(r.get("version") or "")), reverse=True)
+        return rows
+
+    def list_diffs(self, source_key: str) -> list[dict[str, Any]]:
+        diff_dir = self._dir(source_key) / "diffs"
+        if not diff_dir.is_dir():
+            return []
+        rows: list[dict[str, Any]] = []
+        for path in diff_dir.glob("*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            stem = path.stem
+            old_v = str(data.get("old_version") or "")
+            new_v = str(data.get("new_version") or "")
+            if (not old_v or not new_v) and "_to_" in stem:
+                old_v, new_v = stem.split("_to_", 1)
+            rows.append({
+                "kind": "diff",
+                "filename": path.with_suffix(".md").name,
+                "old_version": old_v,
+                "new_version": new_v,
+                "counts": data.get("counts") or {},
+                "total": int(data.get("total") or 0),
+                "saved_at": float(data.get("saved_at") or path.stat().st_mtime),
+                "changes": data.get("changes") or [],
+            })
+        rows.sort(
+            key=lambda r: (_tu_sort_key(str(r.get("new_version") or "")), float(r.get("saved_at") or 0.0)),
+            reverse=True,
+        )
+        return rows
+
+    def get_timeline(self, source_key: str) -> list[dict[str, Any]]:
+        """Return unified TU evolution timeline combining manual diffs, TU PDF archives, and history versions."""
+        entries: list[dict[str, Any]] = []
+        for d in self.list_diffs(source_key):
+            entries.append({
+                "kind": "diff",
+                "version": d["new_version"],
+                "from_version": d["old_version"],
+                "counts": d["counts"],
+                "total": d["total"],
+                "diff_filename": d["filename"],
+                "timestamp": d["saved_at"],
+                "rule_ids": sorted({
+                    str(c.get("title") or "").split()[0]
+                    for c in (d.get("changes") or [])
+                    if isinstance(c, dict) and str(c.get("key") or "").startswith("rule:")
+                })[:20],
+            })
+        for ar in self.list_tu_archives(source_key):
+            entries.append({
+                "kind": "tu_archive",
+                "version": str(ar.get("version") or ""),
+                "from_version": "",
+                "pdf_url": str(ar.get("pdf_url") or ""),
+                "rule_ids": list(ar.get("rule_ids") or [])[:25],
+                "has_ai_summary": bool(ar.get("ai_summary")),
+                "ai_summary": str(ar.get("ai_summary") or ""),
+                "used_ai": bool(ar.get("used_ai")),
+                "from_combined": bool(ar.get("from_combined")),
+                "excerpt": str(ar.get("excerpt") or ""),
+                "timestamp": float(ar.get("archived_at") or 0.0),
+            })
+        entries.sort(
+            key=lambda e: (_tu_sort_key(str(e.get("version") or "")), 1 if e["kind"] == "diff" else 0, float(e.get("timestamp") or 0.0)),
+            reverse=True,
+        )
+        return entries
+
+    def search_rule_history(self, source_key: str, query: str) -> list[dict[str, Any]]:
+        """Search rule evolution across diffs and backfilled TU archives by rule ID or TU version."""
+        q = (query or "").strip()
+        if not q:
+            return []
+        q_upper = q.upper()
+        rule_pat = re.compile(rf"\b{re.escape(q_upper)}\b")
+        hits: list[dict[str, Any]] = []
+
+        for d in self.list_diffs(source_key):
+            ver_match = q_upper in str(d.get("new_version") or "").upper() or q_upper in str(d.get("old_version") or "").upper()
+            for ch in d.get("changes") or []:
+                if not isinstance(ch, dict):
+                    continue
+                key_str = str(ch.get("key") or "")
+                title_str = str(ch.get("title") or "")
+                old_str = str(ch.get("old") or "")
+                new_str = str(ch.get("new") or "")
+                hay = f"{key_str} {title_str} {old_str} {new_str}".upper()
+                if ver_match or key_str.upper() == f"RULE:{q_upper}" or rule_pat.search(hay) or q_upper in title_str.upper():
+                    hits.append({
+                        "kind": "diff",
+                        "version": f"{d['old_version']} → {d['new_version']}",
+                        "sort_version": d["new_version"],
+                        "change": str(ch.get("change") or "modified"),
+                        "title": title_str or key_str,
+                        "old": _excerpt(old_str, 400),
+                        "new": _excerpt(new_str, 400),
+                    })
+
+        for ar in self.list_tu_archives(source_key):
+            ver = str(ar.get("version") or "")
+            full = self.get_tu_archive(source_key, ver)
+            md = str((full or {}).get("markdown") or "")
+            rule_ids = [str(r).upper() for r in (ar.get("rule_ids") or [])]
+            if q_upper == ver.upper() or q_upper in rule_ids or rule_pat.search(md.upper()):
+                # Extract matching lines around the rule ID when searching by rule ID.
+                snippet = str(ar.get("ai_summary") or "")
+                if not snippet and q_upper != ver.upper():
+                    lines = md.splitlines()
+                    matched_chunks: list[str] = []
+                    for idx, line in enumerate(lines):
+                        if rule_pat.search(line.upper()):
+                            window = " ".join(lines[max(0, idx - 1) : min(len(lines), idx + 4)])
+                            matched_chunks.append(_excerpt(window, 360))
+                            if len(matched_chunks) >= 2:
+                                break
+                    snippet = " | ".join(matched_chunks)
+                if not snippet:
+                    snippet = _excerpt(md, 400)
+                hits.append({
+                    "kind": "tu_archive",
+                    "version": ver,
+                    "sort_version": ver,
+                    "change": "tu_update",
+                    "title": f"{ver} 官方 Team Update",
+                    "pdf_url": str(ar.get("pdf_url") or ""),
+                    "ai_summary": str(ar.get("ai_summary") or ""),
+                    "excerpt": snippet,
+                })
+
+        hits.sort(key=lambda h: _tu_sort_key(str(h.get("sort_version") or "")), reverse=True)
+        return hits[:40]
+
 
 # ─── Official page adapters ────────────────────────────────────────────────
 
 
-def choose_ftc_manual(page_html: str, page_url: str = FTC_MANUAL_PAGE_URL) -> tuple[str, str]:
-    """Return ``(manual_pdf_url, version_hint)`` from the official FTC page."""
+def _strip_query(url: str) -> str:
+    parts = urlsplit(url)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
+def derive_frc_html_url(pdf_url: str) -> str:
+    """Derive the official Azure Blob HTML manual URL from the FRC PDF manual URL."""
+    clean = _strip_query(pdf_url)
+    m = re.match(r"^(https?://[^/]+/frc\d+/Manual)/([^/]+)\.pdf$", clean, re.I)
+    if not m:
+        return ""
+    return f"{m.group(1)}/HTML/{m.group(2)}.htm"
+
+
+def derive_frc_tu_urls(latest_tu_url: str) -> list[tuple[str, str]]:
+    """Derive ``[(TU01, url), ..., (TUxx, url)]`` from the latest FRC TeamUpdateXX.pdf URL."""
+    clean = _strip_query(latest_tu_url)
+    m = re.search(r"^(.*TeamUpdate)(\d{1,2})(\.pdf)$", clean, re.I)
+    if not m:
+        return []
+    prefix, num_str, suffix = m.group(1), m.group(2), m.group(3)
+    width = max(2, len(num_str))
+    latest_num = int(num_str)
+    if latest_num <= 0 or latest_num > 60:
+        return []
+    return [(f"TU{n:02d}", f"{prefix}{n:0{width}d}{suffix}") for n in range(1, latest_num + 1)]
+
+
+def discover_ftc_manual(page_html: str, page_url: str = FTC_MANUAL_PAGE_URL) -> ManualDiscovery:
+    """Discover FTC HTML manual, PDF fallback, version hint, and all TU PDF links."""
     soup = BeautifulSoup(page_html, "html.parser")
-    found = ""
+    html_url = ""
+    pdf_url = ""
+    combined_tu_url = ""
+    tu_latest_url = ""
+    tu_map: dict[int, str] = {}
+
     for anchor in soup.find_all("a", href=True):
         text = _norm_ws(anchor.get_text(" ", strip=True))
         href = urljoin(page_url, str(anchor.get("href") or "").strip())
         low_text = text.lower()
-        low_href = href.lower()
-        if "competition manual" not in low_text or "chatbot" in low_text or "html" in low_text:
+        low_href = _strip_query(href).lower()
+
+        if "chatbot" in low_text:
             continue
-        if low_href.endswith("/ftc/game/manual"):
-            found = href
-            break
-    if not found:
-        found = urljoin(page_url, "/ftc/game/manual")
+        if (low_href.endswith("/ftc/game/cm-html") or ("competition manual" in low_text and "html" in low_text)) and not html_url:
+            html_url = href
+        elif low_href.endswith("/ftc/game/manual") and not pdf_url:
+            pdf_url = href
+        elif low_href.endswith("/ftc/game/tu-combined") and not combined_tu_url:
+            combined_tu_url = href
+        elif low_href.endswith("/ftc/game/tu-latest") and not tu_latest_url:
+            tu_latest_url = href
+        else:
+            m_tu = re.search(r"/tu-(\d{1,3})$", low_href)
+            if m_tu:
+                tu_map[int(m_tu.group(1))] = href
+
+    if not html_url:
+        html_url = urljoin(page_url, "/ftc/game/cm-html")
+    if not pdf_url:
+        pdf_url = urljoin(page_url, "/ftc/game/manual")
+
+    tu_links = [(f"TU{num:02d}", tu_map[num]) for num in sorted(tu_map)]
     page_text = _norm_ws(soup.get_text(" ", strip=True))
     match = re.search(r"Competition Manual\s*-\s*Version\s+([A-Za-z0-9._-]+)", page_text, re.I)
-    hint = match.group(1) if match else ""
-    return found, hint
+    hint = match.group(1) if match else (tu_links[-1][0] if tu_links else "")
+    tu_pdf_url = tu_map[max(tu_map)] if tu_map else tu_latest_url
+
+    return ManualDiscovery(
+        html_url=html_url,
+        pdf_url=pdf_url,
+        version_hint=hint,
+        tu_pdf_url=tu_pdf_url,
+        tu_links=tu_links,
+        combined_tu_url=combined_tu_url,
+    )
 
 
-def choose_frc_manual(page_html: str, page_url: str = FRC_MANUAL_PAGE_URL) -> tuple[str, str]:
-    """Return ``(manual_pdf_url, version_hint)`` from the official FRC season-materials page."""
+def discover_frc_manual(page_html: str, page_url: str = FRC_MANUAL_PAGE_URL) -> ManualDiscovery:
+    """Discover FRC PDF manual, derived/linked HTML manual, version hint, and TU PDF links."""
     soup = BeautifulSoup(page_html, "html.parser")
-    candidates: list[tuple[int, str]] = []
+    pdf_candidates: list[tuple[int, str]] = []
+    explicit_html = ""
+    latest_tu_url = ""
+    latest_tu_num = -1
+    combined_tu_url = ""
+
     for anchor in soup.find_all("a", href=True):
         text = _norm_ws(anchor.get_text(" ", strip=True))
         href = urljoin(page_url, str(anchor.get("href") or "").strip())
+        clean_href = _strip_query(href)
         low_text = text.lower()
-        low_href = href.lower()
+        low_href = clean_href.lower()
+
+        if "teamupdate" in low_href and low_href.endswith(".pdf"):
+            if "combined" in low_href:
+                if not combined_tu_url:
+                    combined_tu_url = clean_href
+            else:
+                m_num = re.search(r"teamupdate(\d{1,2})\.pdf$", low_href)
+                if m_num:
+                    num = int(m_num.group(1))
+                    if num >= latest_tu_num:
+                        latest_tu_num = num
+                        latest_tu_url = clean_href
+            continue
+
+        if low_href.endswith((".htm", ".html")) and "gamemanual" in low_href and not explicit_html:
+            explicit_html = clean_href
+            continue
+
         if not low_href.endswith(".pdf") or "translations" in low_href or "teamupdates" in low_href:
             continue
         if "game manual" not in low_text or "translation" in low_text:
             continue
-        # Exact “Game Manual” links are most reliable; season-named links also match.
-        score = 0 if low_text == "game manual" else (1 if low_href.rsplit("/", 1)[-1].lower().startswith(tuple(str(y) for y in range(2020, 2040))) else 2)
-        candidates.append((score, href))
-    if not candidates:
+        score = 0 if low_text == "game manual" else (
+            1 if low_href.rsplit("/", 1)[-1].startswith(tuple(str(y) for y in range(2020, 2040))) else 2
+        )
+        pdf_candidates.append((score, clean_href))
+
+    if not pdf_candidates:
         raise ValueError("FRC 官方赛季材料页未找到 Game Manual PDF 链接")
-    candidates.sort(key=lambda pair: pair[0])
+    pdf_candidates.sort(key=lambda pair: pair[0])
+    pdf_url = pdf_candidates[0][1]
+    html_url = explicit_html or derive_frc_html_url(pdf_url)
+
     page_text = _norm_ws(soup.get_text(" ", strip=True))
     match = re.search(r"Team Update\s+(\d+)", page_text, re.I)
-    hint = f"TU{int(match.group(1)):02d}" if match else ""
-    return candidates[0][1], hint
+    if latest_tu_num >= 0:
+        hint = f"TU{latest_tu_num:02d}"
+    elif match:
+        hint = f"TU{int(match.group(1)):02d}"
+    else:
+        hint = ""
+
+    tu_links = derive_frc_tu_urls(latest_tu_url) if latest_tu_url else []
+    return ManualDiscovery(
+        html_url=html_url,
+        pdf_url=pdf_url,
+        version_hint=hint,
+        tu_pdf_url=latest_tu_url,
+        tu_links=tu_links,
+        combined_tu_url=combined_tu_url,
+    )
+
+
+def discover_manual_details(spec: RuleSourceSpec, page_html: str) -> ManualDiscovery:
+    if spec.key == FTC_RULES_KEY:
+        return discover_ftc_manual(page_html, spec.page_url)
+    return discover_frc_manual(page_html, spec.page_url)
+
+
+def choose_ftc_manual(page_html: str, page_url: str = FTC_MANUAL_PAGE_URL) -> tuple[str, str]:
+    """Compatibility helper returning ``(preferred_manual_url, version_hint)``."""
+    info = discover_ftc_manual(page_html, page_url)
+    return info.html_url or info.pdf_url, info.version_hint
+
+
+def choose_frc_manual(page_html: str, page_url: str = FRC_MANUAL_PAGE_URL) -> tuple[str, str]:
+    """Compatibility helper returning ``(pdf_url, version_hint)``."""
+    info = discover_frc_manual(page_html, page_url)
+    return info.pdf_url, info.version_hint
 
 
 def discover_manual(spec: RuleSourceSpec, page_html: str) -> tuple[str, str]:
-    if spec.key == FTC_RULES_KEY:
-        return choose_ftc_manual(page_html, spec.page_url)
-    return choose_frc_manual(page_html, spec.page_url)
+    info = discover_manual_details(spec, page_html)
+    return (info.html_url or info.pdf_url), info.version_hint
 
 
-def extract_document_text(raw: bytes) -> str:
-    """Extract text from a PDF or HTML manual without performing network I/O."""
+# ─── Charset detection & HTML → structured Markdown ────────────────────────
+
+
+_CHARSET_RE = re.compile(r"charset\s*=\s*[\"']?\s*([A-Za-z0-9._-]+)", re.I)
+_TOC_CLASS_RE = re.compile(r"^MsoToc\d*$", re.I)
+
+
+def _valid_codec(name: str) -> str:
+    candidate = (name or "").strip().strip("\"'")
+    if not candidate:
+        return ""
+    try:
+        codecs.lookup(candidate)
+        return candidate
+    except LookupError:
+        return ""
+
+
+def detect_html_charset(raw: bytes, content_type: str = "") -> str:
+    """Detect HTML charset prioritizing HTTP Content-Type, then HTML meta tags, else UTF-8."""
+    if content_type:
+        m_ct = _CHARSET_RE.search(content_type)
+        if m_ct:
+            codec = _valid_codec(m_ct.group(1))
+            if codec:
+                return codec
+    head_ascii = raw[:4096].decode("ascii", errors="ignore")
+    m_meta = _CHARSET_RE.search(head_ascii)
+    if m_meta:
+        codec = _valid_codec(m_meta.group(1))
+        if codec:
+            return codec
+    return "utf-8"
+
+
+def detect_source_format(raw: bytes, *, content_type: str = "", url: str = "") -> str:
     if raw.startswith(b"%PDF-"):
-        if PdfReader is None:
-            raise ValueError("pypdf 不可用，无法解析 PDF 手册")
-        reader = PdfReader(io.BytesIO(raw))
-        parts: list[str] = []
-        for page in reader.pages:
-            try:
-                parts.append(page.extract_text() or "")
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("[update_watcher] PDF 页面文本提取失败：%s", exc)
-        return "\n".join(parts)
-    html = raw.decode("utf-8", errors="replace")
+        return "pdf"
+    ct = (content_type or "").lower()
+    if "pdf" in ct:
+        return "pdf"
+    if "html" in ct:
+        return "html"
+    low_url = _strip_query(url).lower()
+    if low_url.endswith(".pdf"):
+        return "pdf"
+    return "html"
+
+
+def _render_markdown_table(table_tag: Tag) -> list[str]:
+    """Convert an HTML ``<table>`` into Markdown table lines; unwrap 1x1 Word callout boxes."""
+    raw_rows: list[list[str]] = []
+    for tr in table_tag.find_all("tr", recursive=True):
+        # Skip nested sub-tables handled separately or flatten their cells safely.
+        if tr.find_parent("table") is not table_tag:
+            continue
+        cells = [c for c in tr.find_all(["th", "td"], recursive=False)]
+        if not cells:
+            continue
+        row_vals = [_norm_ws(c.get_text(" ", strip=True)).replace("|", "\\|") for c in cells]
+        if any(row_vals):
+            raw_rows.append(row_vals)
+
+    if not raw_rows:
+        return []
+    max_cols = max(len(r) for r in raw_rows)
+    # Word uses 1-column / 1-row bordered tables for rule boxes and callouts.
+    if len(raw_rows) == 1 and max_cols == 1:
+        lines: list[str] = []
+        for p in table_tag.find_all(["p", "li"]):
+            txt = _norm_ws(p.get_text(" ", strip=True))
+            if txt:
+                lines.append(txt)
+        return lines if lines else [raw_rows[0][0]]
+    if max_cols < 2:
+        return [r[0] for r in raw_rows if r and r[0]]
+
+    padded = [r + [""] * (max_cols - len(r)) for r in raw_rows]
+    header = "| " + " | ".join(padded[0]) + " |"
+    sep = "| " + " | ".join("---" for _ in range(max_cols)) + " |"
+    body = ["| " + " | ".join(row) + " |" for row in padded[1:]]
+    return [header, sep, *body]
+
+
+def html_to_markdown(raw: bytes, *, content_type: str = "") -> str:
+    """Convert Word-exported or standard HTML manual bytes into clean structured Markdown."""
+    charset = detect_html_charset(raw, content_type=content_type)
+    html = raw.decode(charset, errors="replace")
     soup = BeautifulSoup(html, "html.parser")
-    for tag in soup(["script", "style", "noscript"]):
+    for tag in soup(["script", "style", "noscript", "head"]):
         tag.decompose()
-    return soup.get_text("\n", strip=True)
+    for comment in soup.find_all(string=lambda s: isinstance(s, Comment)):
+        comment.extract()
+
+    root = soup.body or soup
+    out: list[str] = []
+
+    def _is_toc_tag(tag: Tag) -> bool:
+        classes = tag.get("class") or []
+        if isinstance(classes, str):
+            classes = [classes]
+        return any(_TOC_CLASS_RE.match(str(c)) for c in classes)
+
+    def _walk(node: Tag) -> None:
+        for child in node.children:
+            if not isinstance(child, Tag):
+                continue
+            name = (child.name or "").lower()
+            if name in ("script", "style", "noscript"):
+                continue
+            if _is_toc_tag(child):
+                continue
+            if name in ("h1", "h2", "h3", "h4"):
+                txt = _norm_ws(child.get_text(" ", strip=True))
+                if txt:
+                    level = int(name[1])
+                    out.append(f"{'#' * level} {txt}")
+            elif name == "table":
+                out.extend(_render_markdown_table(child))
+            elif name == "p":
+                txt = _norm_ws(child.get_text(" ", strip=True))
+                if txt:
+                    out.append(txt)
+            elif name == "li":
+                txt = _norm_ws(child.get_text(" ", strip=True))
+                if txt:
+                    if _RULE_RE.match(txt) or txt.startswith(("- ", "* ")):
+                        out.append(txt)
+                    else:
+                        out.append(f"- {txt}")
+            elif name in ("blockquote", "pre"):
+                txt = _norm_ws(child.get_text(" ", strip=True))
+                if txt:
+                    out.append(txt)
+            else:
+                _walk(child)
+
+    _walk(root)
+    if not out:
+        return root.get_text("\n", strip=True)
+    return "\n".join(out)
 
 
-def extract_version(text: str, hint: str = "", raw_sha: str = "") -> str:
-    """Read the manual's own version banner; never guess from file names alone."""
+def extract_pdf_text(raw: bytes, *, max_pages: int | None = None) -> str:
+    """Extract plain text from PDF bytes using pypdf."""
+    if PdfReader is None:
+        raise ValueError("pypdf 不可用，无法解析 PDF 文档")
+    reader = PdfReader(io.BytesIO(raw))
+    pages = reader.pages[:max_pages] if max_pages is not None else reader.pages
+    parts: list[str] = []
+    for page in pages:
+        try:
+            parts.append(page.extract_text() or "")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[update_watcher] PDF 页面文本提取失败：%s", exc)
+    return "\n".join(parts)
+
+
+def extract_document_text(raw: bytes, *, content_type: str = "") -> str:
+    """Extract structured Markdown (HTML) or text (PDF) without performing network I/O."""
+    if raw.startswith(b"%PDF-"):
+        return extract_pdf_text(raw)
+    return html_to_markdown(raw, content_type=content_type)
+
+
+def extract_version(text: str, *, final_url: str = "", hint: str = "", raw_sha: str = "") -> str:
+    """Read version priority: in-body ``Version:`` banner -> redirected URL filename -> index hint -> hash."""
     head = (text or "")[:6000]
     match = re.search(r"(?im)^\s*Version\s*:\s*([A-Za-z0-9._-]+)", head)
     if match:
@@ -348,9 +961,30 @@ def extract_version(text: str, hint: str = "", raw_sha: str = "") -> str:
     match = re.search(r"\bVersion\s*:\s*([A-Za-z0-9._-]+)", head)
     if match:
         return match.group(1).strip()
+    if final_url:
+        decoded_path = unquote(urlsplit(final_url).path or "")
+        m_url = re.search(r"(?:\bTU[-\s_]*|Team[_\s-]*Update[_\s-]*)(\d{1,3})\b", decoded_path, re.I)
+        if m_url:
+            return f"TU{int(m_url.group(1)):02d}"
     if hint:
         return hint.strip()
     return f"H-{raw_sha[:8]}" if raw_sha else "UNKNOWN"
+
+
+def split_combined_tu_text(text: str) -> dict[str, str]:
+    """Split a Combined Team Update PDF text into ``{'TU01': body, ...}``."""
+    normalized = normalize_rule_text(text)
+    chunks: dict[str, list[str]] = {}
+    current_tu = ""
+    header_re = re.compile(r"^(?:#{1,4}\s+)?Team\s+Update\s+(\d{1,2})\b", re.I)
+    for line in normalized.splitlines():
+        m = header_re.match(line.strip())
+        if m:
+            current_tu = f"TU{int(m.group(1)):02d}"
+            chunks.setdefault(current_tu, []).append(line)
+        elif current_tu:
+            chunks[current_tu].append(line)
+    return {tu: "\n".join(lines).strip() for tu, lines in chunks.items() if lines}
 
 
 # ─── Rule text normalization and clause-level diff ─────────────────────────
@@ -358,19 +992,27 @@ def extract_version(text: str, hint: str = "", raw_sha: str = "") -> str:
 _TOC_LINE_RE = re.compile(r"(?:\.{4,}|\u2026{2,})\s*\d+\s*$")
 _PAGE_FOOTER_RE = re.compile(r"^\s*\d+\s+of\s+\d+\s*$", re.I)
 _VERSION_LINE_RE = re.compile(r"^\s*Version\s*:\s*\S+\s*$", re.I)
+_MD_HEADING_PREFIX_RE = re.compile(r"^(#{1,4})\s+(.*)$")
 _HEADING_RE = re.compile(r"^(\d+(?:\.\d+){0,4})\s+(\S.*)$")
-_RULE_RE = re.compile(r"^([A-Z]{1,3}\d{2,4})\b\s*(.*)$")
+_RULE_RE = re.compile(r"^(?:\*\*)?([A-Z]{1,3}\d{2,4})(?:\*\*)?\b\s*(.*)$")
 
 
 def normalize_rule_text(text: str) -> str:
-    """Normalize PDF/HTML rule text to reduce formatting-only false diffs."""
+    """Normalize PDF/HTML/Markdown rule text to reduce formatting-only false diffs."""
     normalized = unicodedata.normalize("NFKC", str(text or ""))
     normalized = normalized.replace("\r\n", "\n").replace("\r", "\n").replace("\u00a0", " ").replace("\f", "\n")
     normalized = re.sub(r"(?<=\w)-\s*\n\s*(?=[a-z])", "", normalized)
     kept: list[str] = []
     for raw_line in normalized.splitlines():
-        line = _norm_ws(raw_line)
-        line = re.sub(r"\s+\d+\s+of\s+\d+\s*$", "", line, flags=re.I).strip()
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("|") and stripped.endswith("|"):
+            # Preserve Markdown table lines while collapsing inner runs of spaces.
+            line = re.sub(r"[ \t]+", " ", stripped)
+        else:
+            line = _norm_ws(raw_line)
+            line = re.sub(r"\s+\d+\s+of\s+\d+\s*$", "", line, flags=re.I).strip()
         if not line:
             continue
         if _PAGE_FOOTER_RE.match(line) or _VERSION_LINE_RE.match(line) or _TOC_LINE_RE.search(line):
@@ -391,8 +1033,10 @@ def parse_rule_blocks(normalized_text: str) -> list[RuleBlock]:
     blocks: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
     for line in (normalized_text or "").splitlines():
-        rule_match = _RULE_RE.match(line)
-        heading_match = _HEADING_RE.match(line)
+        md_match = _MD_HEADING_PREFIX_RE.match(line)
+        bare = md_match.group(2).strip() if md_match else line
+        rule_match = _RULE_RE.match(bare)
+        heading_match = _HEADING_RE.match(bare)
         is_heading = False
         if heading_match and not rule_match:
             number, title = heading_match.group(1), heading_match.group(2)
@@ -400,18 +1044,23 @@ def parse_rule_blocks(normalized_text: str) -> list[RuleBlock]:
                 top = int(number.split(".", 1)[0])
             except ValueError:
                 top = 999
-            if top <= 30 and len(line) <= 150 and not re.search(r"[.!?;]\s*$", line) and len(title.split()) <= 14:
+            if top <= 30 and len(bare) <= 150 and not re.search(r"[.!?;]\s*$", bare) and len(title.split()) <= 14:
                 is_heading = True
         if rule_match:
             if current is not None:
                 blocks.append(current)
             rule_id = rule_match.group(1)
-            current = {"key": f"rule:{rule_id}", "title": rule_id, "kind": "rule", "lines": [line]}
+            current = {"key": f"rule:{rule_id}", "title": rule_id, "kind": "rule", "lines": [bare]}
         elif is_heading:
             if current is not None:
                 blocks.append(current)
             number = heading_match.group(1)
-            current = {"key": f"section:{number}", "title": line, "kind": "section", "lines": [line]}
+            current = {"key": f"section:{number}", "title": bare, "kind": "section", "lines": [bare]}
+        elif md_match and len(bare) <= 120:
+            if current is not None:
+                blocks.append(current)
+            slug = _safe_part(bare.lower())[:40]
+            current = {"key": f"heading:{slug}", "title": bare, "kind": "section", "lines": [bare]}
         elif current is not None:
             current["lines"].append(line)
         else:
@@ -426,7 +1075,8 @@ def parse_rule_blocks(normalized_text: str) -> list[RuleBlock]:
         seen[key] = count
         if count > 1:
             key = f"{key}#{count}"
-        result.append(RuleBlock(key=key, title=block["title"], kind=block["kind"], text=_norm_ws(" ".join(block["lines"]))))
+        joined = "\n".join(block["lines"]) if any(l.startswith("|") for l in block["lines"]) else _norm_ws(" ".join(block["lines"]))
+        result.append(RuleBlock(key=key, title=block["title"], kind=block["kind"], text=joined))
     return result
 
 
@@ -462,24 +1112,39 @@ def compute_rule_diff(old_text: str, new_text: str, *, max_excerpt_chars: int = 
             if tag in ("insert", "replace"):
                 for p in new_paras[j1:j2]:
                     changes.append({"change": "added" if tag == "insert" else "modified", "key": "paragraph", "title": "paragraph", "old": _excerpt(" ".join(old_paras[i1:i2]), max_excerpt_chars) if tag == "replace" else "", "new": _excerpt(p, max_excerpt_chars)})
-            if tag in ("delete", "replace"):
-                if tag == "delete":
-                    for p in old_paras[i1:i2]:
-                        changes.append({"change": "removed", "key": "paragraph", "title": "paragraph", "old": _excerpt(p, max_excerpt_chars), "new": ""})
+            if tag == "delete":
+                for p in old_paras[i1:i2]:
+                    changes.append({"change": "removed", "key": "paragraph", "title": "paragraph", "old": _excerpt(p, max_excerpt_chars), "new": ""})
     counts = {"added": 0, "removed": 0, "modified": 0}
     for change in changes:
         counts[change["change"]] += 1
     return {"counts": counts, "total": len(changes), "changes": changes, "has_changes": bool(changes)}
 
 
-def render_diff_markdown(diff: dict[str, Any], *, source_label: str, old_version: str, new_version: str, limit: int = 60) -> str:
+def render_diff_markdown(
+    diff: dict[str, Any],
+    *,
+    source_label: str,
+    old_version: str,
+    new_version: str,
+    manual_url: str = "",
+    tu_pdf_url: str = "",
+    limit: int = 80,
+) -> str:
     counts = diff.get("counts") or {}
     lines = [
         f"# {source_label}: {old_version} → {new_version}",
         "",
         f"新增 {counts.get('added', 0)} 条 | 修改 {counts.get('modified', 0)} 条 | 删除 {counts.get('removed', 0)} 条",
-        "",
     ]
+    links: list[str] = []
+    if manual_url:
+        links.append(f"[新版手册]({manual_url})")
+    if tu_pdf_url:
+        links.append(f"[当期官方 Team Update PDF]({tu_pdf_url})")
+    if links:
+        lines.append("参考链接：" + " · ".join(links))
+    lines.append("")
     for index, change in enumerate((diff.get("changes") or [])[:limit], 1):
         lines.append(f"## {index}. [{change.get('change')}] {change.get('title') or change.get('key')}")
         if change.get("old"):
@@ -490,23 +1155,75 @@ def render_diff_markdown(diff: dict[str, Any], *, source_label: str, old_version
     return "\n".join(lines).strip() + "\n"
 
 
+# ─── Member-friendly rule diff summarization ───────────────────────────────
+
+
 RULE_DIFF_SUMMARY_SYSTEM_PROMPT = (
-    "你是严谨的 FTC/FRC 规则变更分析助手。请只根据提供的版本差异，用中文输出：\n"
-    "1. 先用一句话概括本次版本最重要的变化；\n"
-    "2. 再用 3-8 条 '- ' 列表列出需要队伍关注的新增、修改或删除条款；涉及规则编号时保留原编号；\n"
-    "3. 不要编造差异中未出现的内容，不要输出寒暄或多余解释。"
+    "你是面向机器人队伍社员和队员的严谨 FTC/FRC 规则变更分析助手。请严格只依据给定差异，用中文输出以下三部分：\n"
+    "## 一句话重点\n"
+    "- 用一句话说清本版对队伍影响最大的变动。\n"
+    "## 分类变更要点\n"
+    "- 按影响类别分组（仅输出有变动的类别，例如：赛场与得分 / 机器人结构 / 裁判与判罚 / 赛事与奖项 / 其他条款），每条以 '- ' 开头，保留原规则编号（如 R101、G101），简明说明改了什么及对备赛的影响。\n"
+    "## 关键英文原文对照\n"
+    "- 最多列出 3 条最关键的新增或修改原文：`英文原文短句 → 中文释义`（英文必须忠实摘自给定差异）。\n"
+    "约束：不得编造差异中未出现的条款、数值或要求；不要输出寒暄或多余解释。"
 )
+
+TU_ARCHIVE_SUMMARY_SYSTEM_PROMPT = (
+    "你是面向机器人队伍社员和队员的严谨 FTC/FRC Team Update 解读助手。请只依据给定的官方 Team Update 文本，用中文输出：\n"
+    "## 一句话重点\n"
+    "- 用一句话概括本期 Team Update 的核心变动。\n"
+    "## 分类变更要点\n"
+    "- 用 3-6 条 '- ' 列表说明主要修改/新增/澄清的规则（保留规则编号如 G101/R101）。\n"
+    "## 关键英文原文对照\n"
+    "- 最多 3 条：`英文原文短句 → 中文释义`。\n"
+    "约束：严禁编造原文中不存在的信息，不要输出寒暄。"
+)
+
+
+def _classify_change(change: dict[str, Any]) -> str:
+    key = str(change.get("key") or "")
+    title = str(change.get("title") or "").upper()
+    if key.startswith("rule:"):
+        rid = key.split(":", 1)[1].split("#", 1)[0].upper()
+        if rid.startswith("R"):
+            return "机器人结构"
+        if rid.startswith(("G", "H", "I", "C")):
+            return "赛场与比赛规则"
+        if rid.startswith(("E", "T", "L")):
+            return "裁判与赛事"
+        if rid.startswith("A"):
+            return "奖项与评审"
+    if any(w in title for w in ("ROBOT", "CONSTRUCTION", "INSPECTION")):
+        return "机器人结构"
+    if any(w in title for w in ("ARENA", "GAME", "SCORING")):
+        return "赛场与比赛规则"
+    if any(w in title for w in ("AWARD",)):
+        return "奖项与评审"
+    if any(w in title for w in ("TOURNAMENT", "EVENT", "LEAGUE", "CHAMPIONSHIP")):
+        return "裁判与赛事"
+    return "其他条款"
 
 
 def deterministic_rule_summary(diff: dict[str, Any], source_label: str, old_version: str, new_version: str, *, limit: int = 8) -> str:
     counts = diff.get("counts") or {}
     changes = diff.get("changes") or []
-    lines = [f"{source_label} 从 {old_version} 更新到 {new_version}：新增 {counts.get('added', 0)} 条、修改 {counts.get('modified', 0)} 条、删除 {counts.get('removed', 0)} 条。"]
-    for change in changes[:limit]:
-        label = {"added": "新增", "modified": "修改", "removed": "删除"}.get(change.get("change"), change.get("change"))
-        title = change.get("title") or change.get("key") or "条款"
-        snippet = _excerpt(change.get("new") or change.get("old") or "", 180)
-        lines.append(f"- [{label}] {title}：{snippet}")
+    lines = [
+        "## 一句话重点",
+        f"- {source_label} 从 {old_version} 更新到 {new_version}：新增 {counts.get('added', 0)} 条、修改 {counts.get('modified', 0)} 条、删除 {counts.get('removed', 0)} 条。",
+        "",
+        "## 分类变更要点",
+    ]
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for ch in changes[:limit]:
+        grouped.setdefault(_classify_change(ch), []).append(ch)
+    for cat, items in grouped.items():
+        lines.append(f"**{cat}**")
+        for change in items:
+            label = {"added": "新增", "modified": "修改", "removed": "删除"}.get(change.get("change"), change.get("change"))
+            title = change.get("title") or change.get("key") or "条款"
+            snippet = _excerpt(change.get("new") or change.get("old") or "", 180)
+            lines.append(f"- [{label}] {title}：{snippet}")
     if len(changes) > limit:
         lines.append(f"- 另有 {len(changes) - limit} 条变更，详见本地差异报告。")
     return "\n".join(lines)
@@ -521,10 +1238,10 @@ def build_rule_diff_prompt(diff: dict[str, Any], source_label: str, old_version:
     ]
     used = sum(len(p) for p in parts)
     for index, change in enumerate(diff.get("changes") or [], 1):
-        title = change.get('title') or change.get('key')
-        if change.get('key') and change.get('key') != title:
+        title = change.get("title") or change.get("key")
+        if change.get("key") and change.get("key") != title:
             title = f"{title} ({change.get('key')})"
-        chunk = [f"[{index}] {change.get('change')} | {title}"]
+        chunk = [f"[{index}] {change.get('change')} | {_classify_change(change)} | {title}"]
         if change.get("old"):
             chunk.append("旧：" + _excerpt(change["old"], 700))
         if change.get("new"):
@@ -566,4 +1283,46 @@ async def summarize_rule_diff(
         return completion, True
     except Exception as exc:  # noqa: BLE001 - degrade with warning, never drop the notification
         logger.warning("[update_watcher] 规则差异 AI 摘要失败，使用本地确定性摘要：%s %s→%s (%s: %s)", source_label, old_version, new_version, type(exc).__name__, exc)
+        return fallback, False
+
+
+async def summarize_tu_archive_entry(
+    context: Any,
+    *,
+    source_label: str,
+    tu_version: str,
+    markdown_text: str,
+    provider_id: str = "",
+    max_source_chars: int = 10000,
+    timeout_seconds: float = 60.0,
+) -> tuple[str, bool]:
+    """Generate an on-demand Chinese summary for one backfilled historical Team Update."""
+    rules = extract_rule_ids(markdown_text, limit=15)
+    fallback_lines = [
+        f"## {source_label} {tu_version} 本地摘录",
+        f"- 涉及规则编号：{', '.join(rules) if rules else '未识别到显式规则编号'}",
+        f"- 摘要摘录：{_excerpt(markdown_text, 400)}",
+    ]
+    fallback = "\n".join(fallback_lines)
+    pid = (provider_id or "").strip()
+    if not pid or not hasattr(context, "llm_generate"):
+        return fallback, False
+    prompt = (
+        f"来源：{source_label}\n"
+        f"期次：{tu_version}\n"
+        f"涉及规则编号：{', '.join(rules) if rules else '未知'}\n\n"
+        f"Team Update 原文：\n{(markdown_text or '').strip()[:max_source_chars]}"
+    )
+    try:
+        resp = await asyncio.wait_for(
+            context.llm_generate(chat_provider_id=pid, prompt=prompt, system_prompt=TU_ARCHIVE_SUMMARY_SYSTEM_PROMPT),
+            timeout=timeout_seconds,
+        )
+        completion = (getattr(resp, "completion_text", "") or "").strip()
+        if not completion:
+            logger.warning("[update_watcher] 历史 TU AI 分析返回空内容，使用本地摘录：%s %s", source_label, tu_version)
+            return fallback, False
+        return completion, True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[update_watcher] 历史 TU AI 分析失败，使用本地摘录：%s %s (%s: %s)", source_label, tu_version, type(exc).__name__, exc)
         return fallback, False

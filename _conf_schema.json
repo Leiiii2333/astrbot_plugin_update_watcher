@@ -1,27 +1,27 @@
 {
   "ftc_rules_enabled": {
-    "description": "启用 FTC 规则版本更新",
+    "description": "启用 FTC 规则版本更新（官方 HTML）",
     "type": "bool",
     "default": true,
-    "hint": "开启后自动检查 FTC Competition Manual；本地保存当前版与上一版，首次基线静默，只有能对比出规则差异时才通知手动选择的目标。"
+    "hint": "开启后自动抓取 FTC Competition Manual 官方 HTML（cm-html）并转为结构化 Markdown；首次基线与格式切换均静默，仅可对比且存在规则差异时才通知手动选择的目标。"
   },
   "frc_rules_enabled": {
-    "description": "启用 FRC 规则版本更新",
+    "description": "启用 FRC 规则版本更新（HTML 优先 / PDF 回退）",
     "type": "bool",
     "default": true,
-    "hint": "开启后自动检查 FRC Game Manual；本地保存当前版与上一版，首次基线静默，只有能对比出规则差异时才通知手动选择的目标。"
+    "hint": "开启后优先探测 FRC 官方 HTML 手册，若 HTML 不存在、解析异常或 Last-Modified 早于官方 PDF 则自动回退 PDF；首次基线与跨格式切换均静默。"
   },
   "enabled": {
     "description": "启用后台自动轮询",
     "type": "bool",
     "default": true,
-    "hint": "关闭后不再自动轮询推送，但手动 /watch_check 与 LLM 工具仍可用。"
+    "hint": "关闭后不再自动轮询推送，但手动命令（/watch_check、/watch_history、/watch_backfill）与 LLM 工具仍可用。"
   },
   "poll_interval_minutes": {
-    "description": "轮询间隔（分钟）",
+    "description": "全局默认轮询间隔（分钟）",
     "type": "int",
     "default": 30,
-    "hint": "建议 15 至 180 分钟，最小 5 分钟。"
+    "hint": "建议 15 至 180 分钟，最小 5 分钟。单条订阅可单独覆盖此间隔。"
   },
   "request_timeout_seconds": {
     "description": "HTTP 请求超时（秒）",
@@ -45,7 +45,7 @@
     "description": "首次运行静默建立基线",
     "type": "bool",
     "default": true,
-    "hint": "强烈建议开启。新订阅首次抓取时仅写入已见基线，避免把历史 TU01-TU14 等旧条目刷屏推送到群内。"
+    "hint": "强烈建议开启。新订阅首次抓取时仅写入已见基线，避免历史旧条目刷屏推送到群内。"
   },
   "enable_llm_summary": {
     "description": "启用 LLM 中文摘要",
@@ -71,13 +71,31 @@
     "description": "摘要原文截断长度（字符）",
     "type": "int",
     "default": 5000,
-    "hint": "限制传给 LLM 的正文/PDF 摘要长度，防止 token 膨胀。"
+    "hint": "限制传给 LLM 的正文截断长度，防止 token 膨胀。"
   },
-  "extract_ftc_pdf_text": {
-    "description": "自动提取新 Team Update PDF 正文用于摘要",
+  "quiet_hours_enabled": {
+    "description": "启用免打扰时段（东八区）",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，普通订阅在免打扰时段内仅暂存到队列，时段结束后合并为 Digest 卡片统一补发。"
+  },
+  "quiet_hours_start": {
+    "description": "免打扰开始时间（HH:MM，东八区）",
+    "type": "string",
+    "default": "23:00",
+    "hint": "24 小时制，支持跨午夜，例如 23:00。"
+  },
+  "quiet_hours_end": {
+    "description": "免打扰结束时间（HH:MM，东八区）",
+    "type": "string",
+    "default": "07:30",
+    "hint": "24 小时制，例如 07:30。"
+  },
+  "quiet_hours_bypass_rules": {
+    "description": "FTC/FRC 规则更新跳过免打扰时段",
     "type": "bool",
     "default": true,
-    "hint": "仅对新检测到的 Team Update PDF（<=8MB，最多 10 页，兼容 application/octet-stream，按 %PDF- 魔数校验）按需抓取，静默基线阶段不会下载 PDF。"
+    "hint": "开启后，FTC/FRC 规则更新不受免打扰限制立即推送；关闭后，规则更新也会延后至免打扰结束再发。"
   },
   "seen_retention_days": {
     "description": "已见条目去重保留天数",
@@ -101,6 +119,6 @@
     "description": "预置订阅列表（JSON 对象数组）",
     "type": "list",
     "default": [],
-    "hint": "插件启动时幂等导入 SQLite。每项支持 umo、source_type（ftc_gm/rss/webpage）、url、name、css_selector、summary_enabled、enabled。"
+    "hint": "插件启动时幂等导入 SQLite。每项支持 umo、source_type（ftc_rules/frc_rules/rss/webpage/github_releases/json_feed）、url、name、css_selector、include_keywords、exclude_keywords、poll_interval_minutes、summary_enabled、enabled。"
   }
 }

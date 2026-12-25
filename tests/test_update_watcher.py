@@ -83,6 +83,7 @@ def _install_astrbot_stubs() -> None:
     class _RequestStub:
         username = "tester"
         payload: dict = {}
+        query: dict = {}
 
         async def json(self, default=None):
             return self.payload
@@ -174,11 +175,11 @@ class FakeFetcher:
     async def fetch_webpage(self, url, **kwargs):
         return self._next(kwargs.get("source_key", ""), **kwargs)
 
-    async def fetch_ftc_gm(self, url, **kwargs):
-        return self._next(kwargs.get("source_key", "ftc_gm"), **kwargs)
+    async def fetch_json_feed(self, url, **kwargs):
+        return self._next(kwargs.get("source_key", ""), **kwargs)
 
-    async def fetch_ftc_pdf_excerpt(self, *args, **kwargs):
-        return ""
+    async def fetch_github_releases(self, url, **kwargs):
+        return self._next(kwargs.get("source_key", ""), **kwargs)
 
     async def fetch_image_bytes(self, *args, **kwargs):
         raise AssertionError("no image expected")
@@ -423,7 +424,7 @@ class PollerRegressionTest(BaseWatcherTest):
         instance, _ = await self.build(FakeFetcher([]))
         event = FakeEvent("/watch_add webpage https://example.com/news 公告 --selector=a[[")
         outputs = await collect(instance.cmd_watch_add(event))
-        self.assertTrue(any("CSS 选择器无效" in text for text in outputs), outputs)
+        self.assertTrue(any("CSS 选择器" in text for text in outputs), outputs)
         self.assertEqual(await instance.store.list_subscriptions(), [])
 
 
@@ -653,10 +654,11 @@ A101 Judges use the Engineering Portfolio.
 
 
 class FakeRuleResponse:
-    def __init__(self, status_code=200, content=b"", headers=None):
+    def __init__(self, status_code=200, content=b"", headers=None, url=""):
         self.status_code = status_code
         self.content = content
         self.headers = headers or {}
+        self.url = url
         self.text = content.decode("utf-8", errors="replace")
 
     def raise_for_status(self):
@@ -667,30 +669,86 @@ class FakeRuleResponse:
 class FakeRuleFetcher:
     def __init__(self):
         self.versions = {}
+        self.extra_urls = {}
+        self.head_responses = {}
         self.calls = []
 
-    def set_rule(self, which, version, rules_text, etag=None):
+    def set_rule(self, which, version, rules_text, etag=None, *, as_html=True, tu_links=None, combined_url=""):
         if which == "ftc":
             page_url = rule_updates.FTC_MANUAL_PAGE_URL
-            manual_url = "https://ftc-resources.firstinspires.org/ftc/game/manual"
-            page_html = f'<html><body><a href="/ftc/game/manual">Competition Manual - Version {version} (updated Dec 19, 2026)</a></body></html>'
+            manual_url = "https://ftc-resources.firstinspires.org/ftc/game/cm-html"
+            final_url = f"https://ftc-resources.firstinspires.org/ftc/game/cm-html/BIOBUZZ%20Competition%20Manual%20-%20{version}.htm"
+            tu_html = "".join(f'<a href="{u}">Team Update {lbl[2:]}</a>' for lbl, u in (tu_links or []))
+            if not tu_html:
+                tu_html = f'<a href="/ftc/game/tu-{version[2:].lower()}">Team Update {version[2:]}</a>'
+            comb = f'<a href="{combined_url}">Combined Team Update</a>' if combined_url else ""
+            page_html = (
+                f'<html><body>'
+                f'<a href="/ftc/game/manual">BIOBUZZ Competition Manual - Version {version} (updated Dec 23, 2026)</a>'
+                f'<a href="/ftc/game/cm-html">BIOBUZZ Competition Manual HTML</a>'
+                f'{tu_html}{comb}</body></html>'
+            )
+            body = (
+                f'<html><head><meta http-equiv=Content-Type content="text/html; charset=windows-1252"></head>'
+                f'<body>' + "".join(f"<p>{line}</p>" for line in rules_text.splitlines() if line.strip()) + "</body></html>"
+            ).encode("windows-1252")
+            headers = {"etag": etag or f'"{which}-{version}"', "last-modified": "Wed, 23 Dec 2026 17:00:20 GMT", "content-type": "text/html"}
         else:
             page_url = rule_updates.FRC_MANUAL_PAGE_URL
-            manual_url = "https://firstfrc.blob.core.windows.net/frc2027/Manual/2027GameManual.pdf"
-            page_html = f'<html><body><a href="{manual_url}">Game Manual</a><a href="https://x/blurb">Game Manual Translations</a></body></html>'
-        body = (f"Version: {version}\n" + rules_text).encode("utf-8")
-        self.versions[which] = {"page_url": page_url, "manual_url": manual_url, "page_html": page_html, "body": body, "etag": etag or f'"{which}-{version}"'}
+            pdf_url = "https://firstfrc.blob.core.windows.net/frc2027/Manual/2027GameManual.pdf"
+            html_url = "https://firstfrc.blob.core.windows.net/frc2027/Manual/HTML/2027GameManual.htm"
+            manual_url = html_url if as_html else pdf_url
+            final_url = manual_url
+            tu_num = version[2:] if version.upper().startswith("TU") else "01"
+            tu_url = f"https://firstfrc.blob.core.windows.net/frc2027/Manual/TeamUpdates/REBUILT_TeamUpdate{tu_num}.pdf"
+            comb = f'<a href="{combined_url}">Team Updates - Combined</a>' if combined_url else ""
+            page_html = (
+                f'<html><body><a href="{pdf_url}">Game Manual</a>'
+                f'<a href="{tu_url}">Team Update {int(tu_num) if tu_num.isdigit() else 1}</a>'
+                f'{comb}<a href="https://x/blurb">Game Manual Translations</a></body></html>'
+            )
+            if as_html:
+                body = (
+                    f'<html><head><meta http-equiv=Content-Type content="text/html; charset=macintosh"></head>'
+                    f'<body><p>Version: {version}</p>' + "".join(f"<p>{line}</p>" for line in rules_text.splitlines() if line.strip()) + "</body></html>"
+                ).encode("mac_roman")
+                headers = {"etag": etag or f'"{which}-{version}"', "last-modified": "Thu, 07 May 2026 14:00:00 GMT", "content-type": "text/html"}
+                self.head_responses[html_url] = FakeRuleResponse(200, b"", headers, url=html_url)
+                self.head_responses[pdf_url] = FakeRuleResponse(200, b"", {"last-modified": "Thu, 07 May 2026 13:28:28 GMT"}, url=pdf_url)
+            else:
+                body = (f"Version: {version}\n" + rules_text).encode("utf-8")
+                headers = {"etag": etag or f'"{which}-{version}"', "last-modified": "Thu, 07 May 2026 13:28:28 GMT", "content-type": "application/pdf"}
+                self.head_responses[html_url] = FakeRuleResponse(404, b"", {}, url=html_url)
+                self.head_responses[pdf_url] = FakeRuleResponse(200, b"", headers, url=pdf_url)
+        self.versions[which] = {
+            "page_url": page_url,
+            "manual_url": manual_url,
+            "final_url": final_url,
+            "page_html": page_html,
+            "body": body,
+            "etag": headers["etag"],
+            "headers": headers,
+        }
 
-    async def _request_get(self, url, *, etag="", last_modified="", max_bytes=0):
-        self.calls.append({"url": url, "etag": etag, "max_bytes": max_bytes})
+    async def _request_head(self, url, *, extra_headers=None):
+        self.calls.append({"method": "HEAD", "url": url})
+        if url in self.head_responses:
+            return self.head_responses[url]
+        return FakeRuleResponse(404, b"", url=url)
+
+    async def _request_get(self, url, *, etag="", last_modified="", max_bytes=0, extra_headers=None):
+        self.calls.append({"method": "GET", "url": url, "etag": etag, "max_bytes": max_bytes})
+        if url in self.extra_urls:
+            resp = self.extra_urls[url]
+            return resp() if callable(resp) else resp
         for version in self.versions.values():
             if url == version["page_url"]:
-                return FakeRuleResponse(200, version["page_html"].encode("utf-8"))
+                return FakeRuleResponse(200, version["page_html"].encode("utf-8"), url=url)
             if url == version["manual_url"]:
                 if etag and etag == version["etag"]:
-                    return FakeRuleResponse(304, b"", {"etag": etag})
-                return FakeRuleResponse(200, version["body"], {"etag": version["etag"], "last-modified": "Sat, 19 Dec 2026 00:00:00 GMT"})
-        return FakeRuleResponse(404, b"")
+                    return FakeRuleResponse(304, b"", {"etag": etag}, url=version["final_url"])
+                return FakeRuleResponse(200, version["body"], version["headers"], url=version["final_url"])
+        return FakeRuleResponse(404, b"", url=url)
 
     async def close(self):
         return None
@@ -749,7 +807,8 @@ class RuleUpdatesTest(BaseWatcherTest):
         self.assertEqual(self.context.llm_calls[-1]["chat_provider_id"], "test/current-model")
         self.assertEqual(len(self.context.sent), 1)
         sent_text = self.context.sent[0][1]
-        self.assertIn("【规则更新】FTC Competition Manual TU13 → TU14", sent_text)
+        self.assertIn("【规则更新】FTC Competition Manual [HTML] TU13 → TU14", sent_text)
+        self.assertIn("官方 Team Update PDF：https://ftc-resources.firstinspires.org/ftc/game/tu-14", sent_text)
         self.assertIn("AI 摘要", sent_text)
         self.assertIn("新增 1 条 | 修改 1 条 | 删除 1 条", sent_text)
         self.assertEqual(instance._rule_store.get_current("ftc_rules")[0].version, "TU14")
@@ -862,14 +921,25 @@ class RuleEngineTest(unittest.TestCase):
         self.assertFalse(rule_updates.compute_rule_diff(old, new)["has_changes"])
 
     def test_manual_discovery_and_version_extraction(self) -> None:
-        ftc_html = '<a href="/ftc/game/manual">BIOBUZZ Competition Manual - Version TU14 (updated Dec 17, 2026)</a><a href="/ftc/game/cm-html">Competition Manual HTML</a><a href="x">Competition Manual - Chinese</a>'
+        ftc_html = '<a href="/ftc/game/manual">BIOBUZZ Competition Manual - Version TU14 (updated Dec 17, 2026)</a><a href="/ftc/game/cm-html">Competition Manual HTML</a><a href="/ftc/game/tu-14">Team Update 14</a><a href="x">Competition Manual - Chinese</a>'
         url, hint = rule_updates.choose_ftc_manual(ftc_html)
-        self.assertEqual(url, "https://ftc-resources.firstinspires.org/ftc/game/manual")
+        self.assertEqual(url, "https://ftc-resources.firstinspires.org/ftc/game/cm-html")
         self.assertEqual(hint, "TU14")
-        frc_html = '<a href="https://cdn/Manual/2027GameManual.pdf">Game Manual</a><a href="https://cdn/Manual/TeamUpdates/x.pdf">Team Update 3</a><a href="https://cdn/Manual/Translations/2027GameManual-CS.pdf">Simplified Chinese Game Manual</a>'
-        url2, _ = rule_updates.choose_frc_manual(frc_html)
-        self.assertEqual(url2, "https://cdn/Manual/2027GameManual.pdf")
+        ftc_info = rule_updates.discover_ftc_manual(ftc_html)
+        self.assertEqual(ftc_info.tu_pdf_url, "https://ftc-resources.firstinspires.org/ftc/game/tu-14")
+        frc_html = '<a href="https://firstfrc.blob.core.windows.net/frc2027/Manual/2027GameManual.pdf">Game Manual</a><a href="https://firstfrc.blob.core.windows.net/frc2027/Manual/TeamUpdates/REBUILT_TeamUpdate03.pdf">Team Update 3</a><a href="https://firstfrc.blob.core.windows.net/frc2027/Manual/Translations/2027GameManual-CS.pdf">Simplified Chinese Game Manual</a>'
+        frc_info = rule_updates.discover_frc_manual(frc_html)
+        self.assertEqual(frc_info.pdf_url, "https://firstfrc.blob.core.windows.net/frc2027/Manual/2027GameManual.pdf")
+        self.assertEqual(frc_info.html_url, "https://firstfrc.blob.core.windows.net/frc2027/Manual/HTML/2027GameManual.htm")
+        self.assertEqual(len(frc_info.tu_links), 3)
         self.assertEqual(rule_updates.extract_version(" \nVersion: TU14 \n2026-2027 Manual"), "TU14")
+        self.assertEqual(
+            rule_updates.extract_version(
+                "No banner in body",
+                final_url="https://ftc-resources.firstinspires.org/ftc/game/cm-html/BIOBUZZ%20Competition%20Manual%20-%20TU15.htm",
+            ),
+            "TU15",
+        )
 
     def test_version_store_roundtrip_promote_and_restart(self) -> None:
         import tempfile
@@ -900,6 +970,335 @@ class RuleEngineTest(unittest.TestCase):
         fallback = rule_updates.deterministic_rule_summary(diff, "FTC Competition Manual", "TU13", "TU14")
         self.assertIn("新增 1 条、修改 1 条、删除 1 条", fallback)
         self.assertIn("R101", fallback)
+        self.assertIn("机器人结构", fallback)
+
+
+class V3FeaturesTest(BaseWatcherTest):
+    async def test_html_charset_and_table_to_markdown(self) -> None:
+        win_html = (
+            '<html><head><meta http-equiv=Content-Type content="text/html; charset=windows-1252"></head>'
+            '<body><h1>1 FIRST\xae Tech\r\nChallenge</h1>'
+            '<p class="MsoToc1">1 Introduction ..... 3</p>'
+            '<table><tr><th>Rule</th><th>Points</th></tr><tr><td>G101</td><td>10</td></tr></table>'
+            '<table><tr><td><p>R101 Robot weight is 42 lbs.</p></td></tr></table>'
+            '</body></html>'
+        ).encode("windows-1252")
+        md = rule_updates.html_to_markdown(win_html)
+        self.assertIn("# 1 FIRST® Tech Challenge", md)
+        self.assertNotIn("MsoToc1", md)
+        self.assertNotIn("..... 3", md)
+        self.assertIn("| Rule | Points |", md)
+        self.assertIn("| G101 | 10 |", md)
+        self.assertIn("R101 Robot weight is 42 lbs.", md)
+
+        mac_html = (
+            '<html><head><meta http-equiv=Content-Type content="text/html; charset=macintosh"></head>'
+            '<body><h2>2 FIRST® Robotics</h2><p>G201 Match length.</p></body></html>'
+        ).encode("mac_roman")
+        md_mac = rule_updates.html_to_markdown(mac_html)
+        self.assertIn("## 2 FIRST® Robotics", md_mac)
+
+    async def test_frc_stale_html_falls_back_to_pdf(self) -> None:
+        fetcher = FakeRuleFetcher()
+        fetcher.set_rule("frc", "TU22", RULES_V13, as_html=True)
+        pdf_url = "https://firstfrc.blob.core.windows.net/frc2027/Manual/2027GameManual.pdf"
+        html_url = "https://firstfrc.blob.core.windows.net/frc2027/Manual/HTML/2027GameManual.htm"
+        # Make HTML 15 days older than PDF (matching real 2026-04-22 vs 2026-05-07 probe).
+        fetcher.head_responses[html_url] = FakeRuleResponse(200, b"", {"last-modified": "Wed, 22 Apr 2026 00:08:20 GMT"}, url=html_url)
+        fetcher.head_responses[pdf_url] = FakeRuleResponse(200, b"", {"last-modified": "Thu, 07 May 2026 13:28:28 GMT"}, url=pdf_url)
+        fetcher.extra_urls[pdf_url] = FakeRuleResponse(
+            200,
+            ("Version: TU22\n" + RULES_V13).encode("utf-8"),
+            {"content-type": "application/pdf", "last-modified": "Thu, 07 May 2026 13:28:28 GMT"},
+            url=pdf_url,
+        )
+        instance, _ = await self.build(fetcher, {"ftc_rules_enabled": False, "frc_rules_enabled": True})
+        stats = await instance.poll_once()
+        self.assertEqual(stats["rule_baselines"], 1)
+        cur = instance._rule_store.get_current("frc_rules")
+        self.assertIsNotNone(cur)
+        self.assertEqual(cur[0].effective_format(), "pdf")
+        self.assertEqual(cur[0].version, "TU22")
+
+    async def test_cross_format_switch_silently_rebuilds_baseline(self) -> None:
+        fetcher = FakeRuleFetcher()
+        fetcher.set_rule("ftc", "TU15", RULES_V14)
+        instance, _ = await self.build(fetcher, {"ftc_rules_enabled": True, "frc_rules_enabled": False, "enable_llm_summary": True})
+        await instance.store.upsert_subscription(
+            umo="aiocqhttp:GroupMessage:100", source_type="ftc_rules", url=rule_updates.FTC_MANUAL_PAGE_URL, name="FTC",
+        )
+        # Seed a legacy v2.0.0 PDF baseline (empty source_format -> treated as pdf).
+        old_meta = rule_updates.RuleVersionMeta(
+            source_key="ftc_rules", version="TU14", manual_url="https://ftc-resources.firstinspires.org/ftc/game/manual",
+            sha256="oldsha", source_format="",
+        )
+        instance._rule_store.save_current("ftc_rules", b"%PDF-1.4 old", RULES_V13, old_meta, keep_previous=False)
+        stats = await instance.poll_once()
+        self.assertEqual(stats["rule_baselines"], 1)
+        self.assertEqual(stats["rule_updates_detected"], 0)
+        self.assertEqual(stats["rule_notifications_sent"], 0)
+        self.assertEqual(self.context.sent, [])
+        self.assertEqual(self.context.llm_calls, [])
+        cur = instance._rule_store.get_current("ftc_rules")
+        self.assertEqual(cur[0].effective_format(), "html")
+        self.assertEqual(cur[0].version, "TU15")
+
+    async def test_long_term_history_watch_history_and_llm_tool(self) -> None:
+        fetcher = FakeRuleFetcher()
+        fetcher.set_rule("ftc", "TU13", RULES_V13)
+        instance, _ = await self.build(fetcher, {"ftc_rules_enabled": True, "frc_rules_enabled": False})
+        await instance.poll_once()
+        fetcher.set_rule("ftc", "TU14", RULES_V14)
+        await instance.poll_once()
+        rules_v15 = RULES_V14 + "\nR101 Updated robot weight is 48 lbs."
+        fetcher.set_rule("ftc", "TU15", rules_v15)
+        await instance.poll_once()
+
+        hist = instance._rule_store.list_history_versions("ftc_rules")
+        vers = {h["version"] for h in hist}
+        self.assertEqual(vers, {"TU13", "TU14", "TU15"})
+
+        out_tl = await collect(instance.cmd_watch_history(FakeEvent("/watch_history ftc")))
+        self.assertIn("TU14 → TU15", out_tl[0])
+        self.assertIn("TU13 → TU14", out_tl[0])
+
+        out_r101 = await collect(instance.cmd_watch_history(FakeEvent("/watch_history ftc R101")))
+        self.assertIn("R101", out_r101[0])
+        self.assertIn("48 lbs", out_r101[0])
+
+        tool_json = json.loads(await instance.query_rule_history(FakeEvent("q"), source="ftc", query="R101"))
+        self.assertTrue(tool_json["ok"])
+        self.assertGreaterEqual(len(tool_json["hits"]), 2)
+
+        web_mod = sys.modules["astrbot.api.web"]
+        web_mod.request.query = {"source_key": "ftc_rules", "query": "R101"}
+        resp = await instance.api_rule_timeline()
+        data = json.loads(resp.body.decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertGreaterEqual(len(data["hits"]), 2)
+
+    async def test_backfill_idempotent_combined_fallback_and_on_demand_ai(self) -> None:
+        from unittest import mock
+
+        fetcher = FakeRuleFetcher()
+        comb_url = "https://firstfrc.blob.core.windows.net/frc2027/Manual/TeamUpdates/REBUILT_TeamUpdate-Combined.pdf"
+        tu01_url = "https://firstfrc.blob.core.windows.net/frc2027/Manual/TeamUpdates/REBUILT_TeamUpdate01.pdf"
+        tu02_url = "https://firstfrc.blob.core.windows.net/frc2027/Manual/TeamUpdates/REBUILT_TeamUpdate02.pdf"
+        fetcher.set_rule("frc", "TU02", RULES_V13, combined_url=comb_url)
+        fetcher.extra_urls[tu01_url] = FakeRuleResponse(404, b"", url=tu01_url)
+        fetcher.extra_urls[tu02_url] = FakeRuleResponse(200, b"%PDF-1.4 tu02", url=tu02_url)
+        fetcher.extra_urls[comb_url] = FakeRuleResponse(200, b"%PDF-1.4 combined", url=comb_url)
+
+        def fake_pdf_text(raw, **kwargs):
+            if b"tu02" in raw:
+                return "Team Update 02\nG101 updated scoring to 15 points."
+            return "Team Update 01\nR101 robot bumper height clarification.\nTeam Update 02\nG101 updated scoring."
+
+        instance, _ = await self.build(fetcher, {"ftc_rules_enabled": False, "frc_rules_enabled": True, "enable_llm_summary": True})
+        with mock.patch.object(plugin_module, "extract_pdf_text", side_effect=fake_pdf_text):
+            res1 = await instance.backfill_rule_history("frc_rules", with_ai=False)
+            self.assertEqual(res1["archived"], 2)
+            self.assertEqual(res1["analyzed"], 0)
+            self.assertTrue(res1["sources"]["frc_rules"]["used_combined"])
+            self.assertEqual(self.context.sent, [])
+            self.assertEqual(self.context.llm_calls, [])
+            self.assertIsNone(instance._rule_store.get_current("frc_rules"))
+
+            # Idempotent second run skips both.
+            res2 = await instance.backfill_rule_history("frc_rules", with_ai=False)
+            self.assertEqual(res2["archived"], 0)
+            self.assertEqual(res2["skipped"], 2)
+
+        # On-demand AI analysis for TU01 caches summary.
+        ar1 = await instance.analyze_tu_archive("frc_rules", "TU01")
+        self.assertTrue(ar1["used_ai"])
+        self.assertIn("AI 摘要", ar1["ai_summary"])
+        self.assertEqual(len(self.context.llm_calls), 1)
+        # Rule lookup finds TU01 via R101.
+        hits = instance._rule_store.search_rule_history("frc_rules", "R101")
+        self.assertTrue(any(h["version"] == "TU01" for h in hits))
+
+    async def test_github_releases_api_etag_and_atom_fallback_and_json_feed(self) -> None:
+        import httpx
+
+        gh_json = json.dumps([
+            {"id": 101, "tag_name": "v10.2.0", "name": "SDK 10.2", "html_url": "https://github.com/org/repo/releases/tag/v10.2.0", "published_at": "2026-12-20T01:30:00Z", "body": "Fix telemetry"},
+            {"id": 102, "tag_name": "v10.3.0-draft", "draft": True, "html_url": "https://github.com/org/repo/releases/tag/draft"},
+        ]).encode("utf-8")
+        atom_xml = (
+            b'<?xml version="1.0" encoding="utf-8"?>'
+            b'<feed xmlns="http://www.w3.org/2005/Atom"><title>Releases</title>'
+            b'<entry><id>tag:github.com,2008:Repository/1/v10.2.0</id><title>v10.2.0</title>'
+            b'<link href="https://github.com/org/repo/releases/tag/v10.2.0?utm_source=x"/>'
+            b'<updated>2026-12-20T01:30:00Z</updated><content>Atom fallback body</content></entry></feed>'
+        )
+        jf_bytes = json.dumps({
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": "Robotics Feed",
+            "home_page_url": "https://example.org",
+            "items": [
+                {"id": "a1", "url": "https://example.org/p1?utm_campaign=c", "title": "Older", "content_text": "old", "date_published": "2026-12-18T10:00:00Z"},
+                {"id": "a2", "url": "https://example.org/p2?fbclid=123", "title": "Newer", "content_html": "<p>hello</p>", "date_published": "2026-12-19T16:00:00Z"},
+            ],
+        }).encode("utf-8")
+        mode = {"gh": "ok"}
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            if "api.github.com" in str(req.url):
+                if mode["gh"] == "304" and req.headers.get("if-none-match") == '"gh-e1"':
+                    return httpx.Response(304, headers={"etag": '"gh-e1"'})
+                if mode["gh"] == "403":
+                    return httpx.Response(403, text="rate limit")
+                return httpx.Response(200, content=gh_json, headers={"etag": '"gh-e1"'})
+            if str(req.url).endswith("/releases.atom"):
+                return httpx.Response(200, content=atom_xml, headers={"content-type": "application/atom+xml"})
+            if str(req.url).endswith("/feed.json"):
+                return httpx.Response(200, content=jf_bytes, headers={"content-type": "application/feed+json"})
+            return httpx.Response(404)
+
+        async def resolver(_host):
+            return ["93.184.216.34"]
+
+        fetcher = fetchers.UpdateFetcher(transport=httpx.MockTransport(handler), resolver=resolver)
+        try:
+            r1 = await fetcher.fetch_github_releases("org/repo", source_key="github_releases:org/repo")
+            self.assertEqual(len(r1.items), 1)
+            self.assertEqual(r1.items[0].version, "v10.2.0")
+            self.assertEqual(r1.items[0].published_at, "2026-12-20 09:30")
+            self.assertEqual(r1.items[0].category, "github_releases")
+
+            mode["gh"] = "304"
+            r2 = await fetcher.fetch_github_releases("org/repo", source_key="github_releases:org/repo", etag='"gh-e1"')
+            self.assertTrue(r2.not_modified)
+
+            mode["gh"] = "403"
+            r3 = await fetcher.fetch_github_releases("org/repo", source_key="github_releases:org/repo")
+            self.assertEqual(len(r3.items), 1)
+            self.assertEqual(r3.items[0].url, "https://github.com/org/repo/releases/tag/v10.2.0")
+            self.assertEqual(r3.items[0].category, "github_releases")
+
+            jf = await fetcher.fetch_json_feed("https://example.org/feed.json", source_key="json_feed:https://example.org/feed.json")
+            self.assertEqual([i.title for i in jf.items], ["Newer", "Older"])
+            self.assertEqual(jf.items[0].url, "https://example.org/p2")
+            self.assertEqual(jf.items[0].published_at, "2026-12-20 00:00")
+        finally:
+            await fetcher.close()
+
+    async def test_keyword_filter_per_sub_interval_and_overnight_quiet_hours(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        tz8 = timezone(timedelta(hours=8))
+        # 23:30 UTC+8 (inside quiet hours 23:00-07:30)
+        clock = {"now": datetime(2026, 12, 25, 23, 30, tzinfo=tz8).timestamp()}
+        items = [
+            make_item("k1", "FTC rules update G101"),
+            make_item("k2", "Random spam post"),
+            make_item("k3", "FTC rules spam excluded"),
+        ]
+        fetcher = FakeFetcher([
+            FetchResult(items=items, content_hash="hq1"),
+            FetchResult(items=items, content_hash="hq1"),
+            FetchResult(items=[make_item("k4", "FTC rules morning")], content_hash="hq2"),
+        ])
+        cfg = {
+            **self.config,
+            "quiet_hours_enabled": True,
+            "quiet_hours_start": "23:00",
+            "quiet_hours_end": "07:30",
+            "quiet_hours_bypass_rules": False,
+        }
+        instance = plugin_module.UpdateWatcherPlugin(
+            self.context, cfg, data_dir=self.tmp_dir, fetcher=fetcher, now_fn=lambda: clock["now"],
+        )
+        await instance.initialize()
+        self.instances.append(instance)
+
+        sub, _ = await instance.store.upsert_subscription(
+            umo="aiocqhttp:GroupMessage:100",
+            source_type="rss",
+            url="https://example.com/feed",
+            name="过滤源",
+            include_keywords=["rules"],
+            exclude_keywords=["spam"],
+            poll_interval_minutes=60,
+            summary_enabled=False,
+        )
+        await instance.store.mark_baseline_seeded(sub.id)
+        # Backdate last_checked_at so first poll is due.
+        await instance.store._require_conn().execute(
+            "UPDATE subscriptions SET last_checked_at = ? WHERE id = ?",
+            (clock["now"] - 4000, sub.id),
+        )
+        await instance.store._require_conn().commit()
+
+        # Quiet hours poll: k2/k3 filtered out, k1 queued into quiet_queue without sending.
+        st1 = await instance.poll_once(seed_only_override=False)
+        self.assertEqual(st1["filtered_items"], 2)
+        self.assertEqual(st1["quiet_queued"], 1)
+        self.assertEqual(st1["sent_items"], 0)
+        self.assertEqual(self.context.sent, [])
+
+        # 10 minutes later: custom 60m interval skips this sub.
+        clock["now"] += 600
+        st_skip = await instance.poll_once(seed_only_override=False)
+        self.assertEqual(st_skip["skipped_interval"], 1)
+
+        # Next morning 08:00 UTC+8: quiet queue flushes k1 as digest, plus new k4 delivered.
+        clock["now"] = datetime(2026, 12, 26, 8, 0, tzinfo=tz8).timestamp()
+        st2 = await instance.poll_once(seed_only_override=False)
+        self.assertEqual(st2["quiet_flushed"], 1)
+        self.assertGreaterEqual(st2["sent_items"], 1)
+        self.assertEqual(await instance.store.count_quiet_queue(), 0)
+        self.assertTrue(any("FTC rules update G101" in msg for _, msg in self.context.sent))
+
+    async def test_legacy_ftc_gm_rejected_and_stale_db_row_safely_skipped(self) -> None:
+        instance, _ = await self.build(FakeFetcher([]))
+        web_mod = sys.modules["astrbot.api.web"]
+        web_mod.request.payload = {"source_type": "ftc_gm", "umo": "aiocqhttp:GroupMessage:100"}
+        resp = await instance.api_save_subscription()
+        self.assertEqual(resp.status_code, 400)
+
+        out = await collect(instance.cmd_watch_add(FakeEvent("/watch_add ftc_gm")))
+        self.assertIn("用法：", out[0])
+
+        # Insert a legacy ftc_gm row directly to simulate pre-v3.0.0 watcher.db.
+        await instance.store._require_conn().execute(
+            """
+            INSERT INTO subscriptions (umo, source_key, source_type, url, name, created_at, updated_at)
+            VALUES ('aiocqhttp:GroupMessage:100', 'ftc_gm', 'ftc_gm', 'https://old', 'Legacy', 1, 1)
+            """
+        )
+        await instance.store._require_conn().commit()
+        stats = await instance.poll_once()
+        self.assertEqual(stats["skipped_deprecated"], 1)
+        self.assertEqual(stats["errors"], [])
+        # Stale row is NOT deleted automatically.
+        rows = await instance.store.list_subscriptions()
+        self.assertTrue(any(r.source_type == "ftc_gm" for r in rows))
+
+    async def test_dual_button_rule_card_includes_tu_pdf(self) -> None:
+        card = cards.build_rule_update_card(
+            source_label="FTC Competition Manual",
+            old_version="TU14",
+            new_version="TU15",
+            summary_text="## 一句话重点\n- G101 调整",
+            counts={"added": 1, "modified": 2, "removed": 0},
+            manual_url="https://ftc-resources.firstinspires.org/ftc/game/cm-html",
+            tu_pdf_url="https://ftc-resources.firstinspires.org/ftc/game/tu-15",
+            source_format="html",
+            template="green",
+        )
+        tags = [t["text"]["content"] for t in card["header"]["text_tag_list"]]
+        self.assertIn("HTML", tags)
+        col_set = [el for el in card["body"]["elements"] if el["tag"] == "column_set"][0]
+        urls = [col["elements"][0]["behaviors"][0]["default_url"] for col in col_set["columns"]]
+        self.assertEqual(
+            urls,
+            [
+                "https://ftc-resources.firstinspires.org/ftc/game/cm-html",
+                "https://ftc-resources.firstinspires.org/ftc/game/tu-15",
+            ],
+        )
 
 
 if __name__ == "__main__":

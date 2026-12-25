@@ -1,4 +1,4 @@
-"""AstrBot plugin: asynchronous update watcher with LLM summarization."""
+"""AstrBot plugin: FTC/FRC HTML-first rule watcher, TU backfill, and multi-source RSS/Feed push."""
 
 from __future__ import annotations
 
@@ -6,12 +6,13 @@ import asyncio
 import hashlib
 import io
 import json
+import re
 import shlex
 import time
 import uuid
 from contextlib import suppress
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -22,38 +23,105 @@ from astrbot.api.web import error_response, json_response, request
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-from .cards import build_digest_card, build_item_card, build_items_text, build_preview_card, build_rule_update_card, build_rule_update_text
+from .cards import (
+    build_digest_card,
+    build_item_card,
+    build_items_text,
+    build_preview_card,
+    build_rule_update_card,
+    build_rule_update_text,
+)
 from .fetchers import (
-    FTC_GAME_URL,
     FeedItem,
     FetchResult,
+    SSRFBlockedError,
     UpdateFetcher,
+    normalize_github_releases_url,
+    parse_http_datetime,
     resolve_proxy,
     validate_css_selector,
 )
-from .store import Subscription, WatcherStore
-from .summarizer import SummaryResult, summarize_item_structured
 from .rule_updates import (
     FRC_MANUAL_PAGE_URL,
     FRC_RULES_KEY,
     FTC_MANUAL_PAGE_URL,
     FTC_RULES_KEY,
-    RULE_SOURCE_SPECS,
     RULE_SOURCE_KEYS,
+    RULE_SOURCE_SPECS,
     RuleSourceSpec,
     RuleVersionMeta,
     RuleVersionStore,
     compute_rule_diff,
-    discover_manual,
+    detect_source_format,
+    deterministic_rule_summary,
+    discover_manual_details,
     extract_document_text,
+    extract_pdf_text,
     extract_version,
     normalize_rule_text,
+    normalize_tu_label,
     render_diff_markdown,
+    split_combined_tu_text,
     summarize_rule_diff,
+    summarize_tu_archive_entry,
 )
+from .store import (
+    SUPPORTED_SOURCE_TYPES,
+    Subscription,
+    WatcherStore,
+    normalize_keywords,
+    normalize_poll_interval,
+)
+from .summarizer import SummaryResult, summarize_item_structured
 
 PLUGIN_NAME = "astrbot_plugin_update_watcher"
 INITIAL_POLL_DELAY_SECONDS = 12
+_UTC8 = timezone(timedelta(hours=8))
+
+CONSOLE_PRESETS: list[dict[str, Any]] = [
+    {
+        "label": "FTC 官方规则更新（HTML）",
+        "source_type": FTC_RULES_KEY,
+        "url": "",
+        "name": "FTC Competition Manual",
+        "hint": "自动抓取官方 cm-html，条款级对比并附当期 TU PDF 按钮",
+    },
+    {
+        "label": "FRC 官方规则更新（HTML 优先 / PDF 回退）",
+        "source_type": FRC_RULES_KEY,
+        "url": "",
+        "name": "FRC Game Manual",
+        "hint": "优先探测官方 HTML，滞后或缺失时自动回退 PDF",
+    },
+    {
+        "label": "FTC 官方论坛最新帖子（Discourse RSS）",
+        "source_type": "rss",
+        "url": "https://ftc-community.firstinspires.org/latest.rss",
+        "name": "FTC 官方论坛动态",
+        "hint": "建议配合关键词白名单（如 rules, inspection, SDK）降低刷屏",
+    },
+    {
+        "label": "FTC Robot Controller SDK（GitHub Releases）",
+        "source_type": "github_releases",
+        "url": "https://github.com/FIRST-Tech-Challenge/FtcRobotController/releases",
+        "name": "FtcRobotController 发版",
+        "hint": "支持 owner/repo 或 GitHub 仓库链接，自动 ETag + Atom 回退",
+    },
+    {
+        "label": "WPILib Suite（GitHub Releases）",
+        "source_type": "github_releases",
+        "url": "https://github.com/wpilibsuite/allwpilib/releases",
+        "name": "WPILib 发版",
+        "hint": "跟踪 FRC 官方工具链与库更新",
+    },
+    {
+        "label": "JSON Feed 1.1 示例",
+        "source_type": "json_feed",
+        "url": "https://www.jsonfeed.org/feed.json",
+        "name": "JSON Feed 订阅",
+        "hint": "支持标准 JSON Feed 1.0 / 1.1 接口",
+    },
+]
 
 
 def _safe_int(value: Any, default: int, *, minimum: int = 0, maximum: int = 100000) -> int:
@@ -67,7 +135,7 @@ def _safe_int(value: Any, default: int, *, minimum: int = 0, maximum: int = 1000
 def _format_ts(ts: float | None) -> str:
     if not ts:
         return "从未"
-    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+    return datetime.fromtimestamp(ts, tz=_UTC8).strftime("%Y-%m-%d %H:%M")
 
 
 def _mask_target(umo: str) -> str:
@@ -77,8 +145,28 @@ def _mask_target(umo: str) -> str:
     return (umo or "")[:12] + ("..." if len(umo or "") > 12 else "")
 
 
-def _parse_add_args(raw_text: str) -> tuple[str, str, str, str]:
-    """Parse ``/watch_add <type> [url] [name] [--selector=CSS]``."""
+def _parse_hhmm(raw: str, default_minutes: int) -> int:
+    m = re.match(r"^\s*(\d{1,2})\s*:\s*(\d{2})\s*$", str(raw or ""))
+    if not m:
+        return default_minutes
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return hh * 60 + mm
+    return default_minutes
+
+
+def _matches_keywords(item: FeedItem, include_keywords: list[str], exclude_keywords: list[str]) -> bool:
+    """Case-insensitive substring matching across title, version, and excerpt."""
+    haystack = f"{item.title}\n{item.version}\n{item.excerpt}".lower()
+    if include_keywords and not any(kw.lower() in haystack for kw in include_keywords):
+        return False
+    if exclude_keywords and any(kw.lower() in haystack for kw in exclude_keywords):
+        return False
+    return True
+
+
+def _parse_add_args(raw_text: str) -> dict[str, Any]:
+    """Parse ``/watch_add <type> [url] [name] [--selector=CSS] [--include=a,b] [--exclude=c,d] [--interval=60]``."""
     text = (raw_text or "").strip()
     try:
         tokens = shlex.split(text)
@@ -86,10 +174,11 @@ def _parse_add_args(raw_text: str) -> tuple[str, str, str, str]:
         tokens = text.split()
     if tokens and tokens[0].lstrip("/").lower() in ("watch_add", "sub_update"):
         tokens = tokens[1:]
-    if not tokens:
-        return "", "", "", ""
 
     selector = ""
+    include_raw = ""
+    exclude_raw = ""
+    interval_raw = ""
     positional: list[str] = []
     i = 0
     while i < len(tokens):
@@ -99,20 +188,42 @@ def _parse_add_args(raw_text: str) -> tuple[str, str, str, str]:
         elif tok == "--selector" and i + 1 < len(tokens):
             selector = tokens[i + 1].strip()
             i += 1
+        elif tok.startswith("--include="):
+            include_raw = tok.split("=", 1)[1].strip()
+        elif tok == "--include" and i + 1 < len(tokens):
+            include_raw = tokens[i + 1].strip()
+            i += 1
+        elif tok.startswith("--exclude="):
+            exclude_raw = tok.split("=", 1)[1].strip()
+        elif tok == "--exclude" and i + 1 < len(tokens):
+            exclude_raw = tokens[i + 1].strip()
+            i += 1
+        elif tok.startswith("--interval="):
+            interval_raw = tok.split("=", 1)[1].strip()
+        elif tok == "--interval" and i + 1 < len(tokens):
+            interval_raw = tokens[i + 1].strip()
+            i += 1
         else:
             positional.append(tok)
         i += 1
 
     if not positional:
-        return "", "", "", selector
+        return {"source_type": "", "url": "", "name": "", "selector": selector, "include": include_raw, "exclude": exclude_raw, "interval": interval_raw}
     stype = positional[0].strip().lower()
-    if stype == "ftc_gm":
-        url = FTC_GAME_URL
-        name = " ".join(positional[1:]).strip() if len(positional) > 1 else "FTC 规则与 Team Updates"
-        return stype, url, name, ""
+    if stype in RULE_SOURCE_KEYS:
+        name = " ".join(positional[1:]).strip()
+        return {"source_type": stype, "url": "", "name": name, "selector": "", "include": include_raw, "exclude": exclude_raw, "interval": interval_raw}
     url = positional[1].strip() if len(positional) > 1 else ""
     name = " ".join(positional[2:]).strip() if len(positional) > 2 else ""
-    return stype, url, name, selector
+    return {
+        "source_type": stype,
+        "url": url,
+        "name": name,
+        "selector": selector,
+        "include": include_raw,
+        "exclude": exclude_raw,
+        "interval": interval_raw,
+    }
 
 
 def _strip_cmd_prefix(raw_text: str, names: tuple[str, ...]) -> str:
@@ -123,8 +234,17 @@ def _strip_cmd_prefix(raw_text: str, names: tuple[str, ...]) -> str:
     return text
 
 
+def _normalize_rule_source_arg(raw: str) -> str:
+    val = (raw or "").strip().lower()
+    if val in ("ftc", "ftc_rules"):
+        return FTC_RULES_KEY
+    if val in ("frc", "frc_rules"):
+        return FRC_RULES_KEY
+    return ""
+
+
 class UpdateWatcherPlugin(Star):
-    """监控 FTC 规则手册 / Team Updates、RSS/Atom 与网页变更并生成中文摘要。"""
+    """Background FTC/FRC HTML rule watcher + multi-source RSS/JSON Feed/GitHub Releases watcher."""
 
     def __init__(
         self,
@@ -133,19 +253,21 @@ class UpdateWatcherPlugin(Star):
         *,
         data_dir: Path | None = None,
         fetcher: UpdateFetcher | None = None,
-        store: WatcherStore | None = None,
+        now_fn: Any = None,
     ) -> None:
         super().__init__(context)
-        # Keep the AstrBotConfig object itself: copying it to a plain dict
-        # severed the link and made dashboard hot-reload changes invisible.
+        # Keep AstrBotConfig reference intact so Dashboard hot-reloads take effect live.
         self.config: Any = config if config is not None else {}
         self._data_dir = Path(data_dir) if data_dir is not None else self._resolve_data_dir()
-        db_path = self._data_dir / "plugin_data" / PLUGIN_NAME / "watcher.db"
-        self.store = store if store is not None else WatcherStore(db_path)
-        self._rule_store = RuleVersionStore(self._data_dir / "plugin_data" / PLUGIN_NAME / "rule_versions")
-        self._fetcher = fetcher
+        self._plugin_data_dir = self._data_dir / "plugin_data" / PLUGIN_NAME
+        self.store = WatcherStore(self._plugin_data_dir / "watcher.db")
+        self._rule_store = RuleVersionStore(self._plugin_data_dir / "rule_versions")
+        self._injected_fetcher = fetcher
+        self._fetcher: UpdateFetcher | None = fetcher
+        self._now_fn = now_fn if callable(now_fn) else time.time
         self._poll_task: asyncio.Task[None] | None = None
         self._poll_lock = asyncio.Lock()
+        self._backfill_lock = asyncio.Lock()
         self._initialized = False
         self._register_web_apis(context)
 
@@ -153,23 +275,47 @@ class UpdateWatcherPlugin(Star):
     def _resolve_data_dir() -> Path:
         try:
             return Path(get_astrbot_data_path())
-        except Exception:
+        except Exception:  # pragma: no cover
             return Path("data")
 
+    def _now(self) -> float:
+        return float(self._now_fn())
+
     def _get_fetcher(self) -> UpdateFetcher:
+        if self._injected_fetcher is not None:
+            return self._injected_fetcher
         if self._fetcher is None:
-            effective_proxy = resolve_proxy(
-                str(self.config.get("proxy", "") or ""),
-                data_dir=self._data_dir,
-            )
-            timeout = _safe_int(self.config.get("request_timeout_seconds", 20), 20, minimum=5, maximum=120)
+            proxy = resolve_proxy(str(self.config.get("proxy", "") or ""), data_dir=self._data_dir)
+            timeout = float(_safe_int(self.config.get("request_timeout_seconds", 20), 20, minimum=5, maximum=120))
             attempts = _safe_int(self.config.get("request_attempts", 2), 2, minimum=1, maximum=5)
             self._fetcher = UpdateFetcher(
-                proxy=effective_proxy,
-                timeout_seconds=float(timeout),
+                proxy=proxy,
+                timeout_seconds=timeout,
                 request_attempts=attempts,
             )
         return self._fetcher
+
+    def _is_quiet_hours(self) -> bool:
+        if not bool(self.config.get("quiet_hours_enabled", False)):
+            return False
+        start_min = _parse_hhmm(str(self.config.get("quiet_hours_start", "23:00") or "23:00"), 23 * 60)
+        end_min = _parse_hhmm(str(self.config.get("quiet_hours_end", "07:30") or "07:30"), 7 * 60 + 30)
+        if start_min == end_min:
+            return False
+        dt = datetime.fromtimestamp(self._now(), tz=_UTC8)
+        cur_min = dt.hour * 60 + dt.minute
+        if start_min < end_min:
+            return start_min <= cur_min < end_min
+        return cur_min >= start_min or cur_min < end_min
+
+    def _is_sub_due(self, sub: Subscription, global_interval_min: int) -> bool:
+        # Subscriptions inheriting the global interval follow the caller/poller schedule directly;
+        # only explicit per-subscription intervals throttle poll_once().
+        if sub.poll_interval_minutes is None:
+            return True
+        if not sub.baseline_seeded or not sub.last_checked_at:
+            return True
+        return (self._now() - float(sub.last_checked_at)) >= max(1, int(sub.poll_interval_minutes)) * 60
 
     def _load_preconfigured_list(self) -> list[dict[str, Any]]:
         raw = self.config.get("preconfigured_subscriptions", [])
@@ -180,7 +326,7 @@ class UpdateWatcherPlugin(Star):
             try:
                 raw = json.loads(raw)
             except ValueError:
-                logger.warning("[%s] preconfigured_subscriptions JSON 解析失败，已忽略。", PLUGIN_NAME)
+                logger.warning("[%s] preconfigured_subscriptions 不是合法 JSON，已忽略。", PLUGIN_NAME)
                 return []
         if not isinstance(raw, list):
             return []
@@ -192,30 +338,38 @@ class UpdateWatcherPlugin(Star):
             umo = str(entry.get("umo", "") or "").strip()
             stype = str(entry.get("source_type", "") or "").strip().lower()
             url = str(entry.get("url", "") or "").strip()
-            if not umo or stype not in ("ftc_gm", "ftc_rules", "frc_rules", "rss", "webpage"):
+            if not umo or stype not in SUPPORTED_SOURCE_TYPES:
                 continue
-            if stype == "ftc_gm" and not url:
-                url = FTC_GAME_URL
-            if stype == FTC_RULES_KEY and not url:
+            if stype == FTC_RULES_KEY:
                 url = FTC_MANUAL_PAGE_URL
-            if stype == FRC_RULES_KEY and not url:
+            elif stype == FRC_RULES_KEY:
                 url = FRC_MANUAL_PAGE_URL
-            if stype != "ftc_gm" and not url.startswith(("http://", "https://")):
+            elif stype == "github_releases":
+                try:
+                    url = normalize_github_releases_url(url)
+                except ValueError as exc:
+                    logger.warning("[%s] 预置订阅 GitHub 地址无效，已跳过：%s", PLUGIN_NAME, exc)
+                    continue
+            elif not url:
                 continue
             try:
-                css_selector = validate_css_selector(str(entry.get("css_selector", "") or ""))
+                selector = validate_css_selector(str(entry.get("css_selector", "") or ""))
+                interval = normalize_poll_interval(entry.get("poll_interval_minutes"))
             except ValueError as exc:
-                logger.warning("[%s] 预置订阅 %s 的 CSS 选择器无效，已跳过：%s", PLUGIN_NAME, entry.get("name", ""), exc)
+                logger.warning("[%s] 预置订阅参数无效，已跳过：%s", PLUGIN_NAME, exc)
                 continue
             _, created = await self.store.upsert_subscription(
                 umo=umo,
                 source_type=stype,
                 url=url,
                 name=str(entry.get("name", "") or "").strip(),
-                css_selector=css_selector,
+                css_selector=selector if stype == "webpage" else "",
                 summary_enabled=bool(entry.get("summary_enabled", True)),
                 enabled=bool(entry.get("enabled", True)),
                 preserve_existing=True,
+                include_keywords=entry.get("include_keywords"),
+                exclude_keywords=entry.get("exclude_keywords"),
+                poll_interval_minutes=interval,
             )
             if created:
                 count += 1
@@ -226,44 +380,35 @@ class UpdateWatcherPlugin(Star):
         if self._initialized:
             return
         await self.store.initialize()
-        added = await self._seed_preconfigured_subscriptions()
-        retention_days = _safe_int(self.config.get("seen_retention_days", 90), 90, minimum=1, maximum=3650)
-        await self.store.prune_old_items(retention_days)
-        effective_proxy = resolve_proxy(
-            str(self.config.get("proxy", "") or ""),
-            data_dir=self._data_dir,
-        )
-        logger.info(
-            "[%s] 已初始化（新导入预置订阅=%d，代理=%s，首次静默基线=%s）。",
-            PLUGIN_NAME,
-            added,
-            "已配置" if effective_proxy else "直连",
-            bool(self.config.get("seed_on_first_run", True)),
-        )
+        imported = await self._seed_preconfigured_subscriptions()
         self._initialized = True
-        if bool(self.config.get("enabled", True)) and (
-            self._poll_task is None or self._poll_task.done()
-        ):
-            self._poll_task = asyncio.create_task(
-                self._poll_loop(),
-                name=f"{PLUGIN_NAME}:poller",
-            )
+        if imported:
+            logger.info("[%s] 已导入 %d 条预置订阅。", PLUGIN_NAME, imported)
+        if bool(self.config.get("enabled", True)):
+            if self._poll_task is None or self._poll_task.done():
+                self._poll_task = asyncio.create_task(self._poll_loop(), name=f"{PLUGIN_NAME}_poller")
+                logger.info(
+                    "[%s] 后台轮询已启动（间隔 %d 分钟）。",
+                    PLUGIN_NAME,
+                    _safe_int(self.config.get("poll_interval_minutes", 30), 30, minimum=5, maximum=1440),
+                )
+        else:
+            logger.info("[%s] 后台轮询未启用（enabled=false），仅手动命令与工具可用。", PLUGIN_NAME)
 
     async def terminate(self) -> None:
-        """Cancel background poller and close HTTP/SQLite resources cleanly."""
+        """Cleanly cancel background poller and release HTTP/SQLite resources."""
         task = self._poll_task
         self._poll_task = None
         if task is not None and not task.done():
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
-        if self._fetcher is not None:
-            with suppress(Exception):
-                await self._fetcher.close()
-        with suppress(Exception):
-            await self.store.close()
+        if self._fetcher is not None and self._fetcher is not self._injected_fetcher:
+            await self._fetcher.close()
+            self._fetcher = None
+        await self.store.close()
         self._initialized = False
-        logger.info("[%s] 已停止并释放资源。", PLUGIN_NAME)
+        logger.info("[%s] 插件资源已清理。", PLUGIN_NAME)
 
     async def _poll_loop(self) -> None:
         try:
@@ -272,19 +417,24 @@ class UpdateWatcherPlugin(Star):
                 if bool(self.config.get("enabled", True)):
                     try:
                         await self.poll_once()
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        logger.error("[%s] 轮询周期异常：%s", PLUGIN_NAME, exc)
+                    except Exception as exc:  # noqa: BLE001 - keep loop alive
+                        logger.exception("[%s] 后台轮询异常：%s", PLUGIN_NAME, exc)
                 interval_min = _safe_int(
-                    self.config.get("poll_interval_minutes", 30),
-                    30,
-                    minimum=5,
-                    maximum=1440,
+                    self.config.get("poll_interval_minutes", 30), 30, minimum=5, maximum=1440
                 )
+                try:
+                    subs = await self.store.list_subscriptions(enabled_only=True)
+                    custom_intervals = [
+                        s.poll_interval_minutes for s in subs
+                        if s.poll_interval_minutes and s.source_type not in RULE_SOURCE_KEYS
+                    ]
+                    if custom_intervals:
+                        interval_min = max(5, min(interval_min, min(custom_intervals)))
+                except Exception:  # noqa: BLE001
+                    pass
                 await asyncio.sleep(interval_min * 60)
         except asyncio.CancelledError:
-            return
+            raise
 
     async def _fetch_for_source(
         self,
@@ -299,23 +449,32 @@ class UpdateWatcherPlugin(Star):
         last_hash = state.last_content_hash if use_conditional else ""
         max_chars = _safe_int(self.config.get("summary_max_source_chars", 5000), 5000, minimum=500, maximum=20000)
 
-        if sub.source_type == "ftc_gm":
-            result = await fetcher.fetch_ftc_gm(
-                sub.url or FTC_GAME_URL,
-                source_key=sub.source_key,
-                etag=etag,
-                last_modified=lm,
-            )
-        elif sub.source_type == "rss":
-            result = await fetcher.fetch_rss(
+        if sub.source_type == "rss":
+            return await fetcher.fetch_rss(
                 sub.url,
                 source_key=sub.source_key,
                 etag=etag,
                 last_modified=lm,
                 max_excerpt_chars=max_chars,
             )
-        elif sub.source_type == "webpage":
-            result = await fetcher.fetch_webpage(
+        if sub.source_type == "json_feed":
+            return await fetcher.fetch_json_feed(
+                sub.url,
+                source_key=sub.source_key,
+                etag=etag,
+                last_modified=lm,
+                max_excerpt_chars=max_chars,
+            )
+        if sub.source_type == "github_releases":
+            return await fetcher.fetch_github_releases(
+                sub.url,
+                source_key=sub.source_key,
+                etag=etag,
+                last_modified=lm,
+                max_excerpt_chars=max_chars,
+            )
+        if sub.source_type == "webpage":
+            return await fetcher.fetch_webpage(
                 sub.url,
                 source_key=sub.source_key,
                 css_selector=sub.css_selector,
@@ -324,13 +483,7 @@ class UpdateWatcherPlugin(Star):
                 last_content_hash=last_hash,
                 max_excerpt_chars=max_chars,
             )
-        else:
-            raise ValueError(f"Unsupported source_type: {sub.source_type}")
-
-        # Pure read/fetch: never advance ETag/Last-Modified/content hash here.
-        # The poller commits source state only after baseline/delivery succeeds;
-        # check_update_feeds (LLM tool) must never mutate the poller's baseline.
-        return result
+        raise ValueError(f"Unsupported source_type: {sub.source_type}")
 
     async def _send_text(self, umo: str, text: str) -> bool:
         chain = MessageChain().message(text)
@@ -357,7 +510,6 @@ class UpdateWatcherPlugin(Star):
             "请排查权限/群状态后在群内或私聊执行 /watch_reset 恢复。"
         )
         logger.warning("[%s] %s", PLUGIN_NAME, msg.replace("\n", " | "))
-        # Best-effort DM notification to first configured admin using the same platform prefix.
         platform_prefix = target_umo.split(":", 1)[0] if ":" in target_umo else ""
         admins = self._get_admin_ids()
         if platform_prefix and admins:
@@ -365,27 +517,7 @@ class UpdateWatcherPlugin(Star):
             with suppress(Exception):
                 await self._send_text(admin_umo, msg)
 
-    async def _enrich_item_if_needed(self, item: FeedItem) -> FeedItem:
-        if (
-            item.category == "team_update"
-            and bool(self.config.get("extract_ftc_pdf_text", True))
-            and item.url.startswith(("http://", "https://"))
-        ):
-            max_chars = _safe_int(
-                self.config.get("summary_max_source_chars", 5000),
-                5000,
-                minimum=500,
-                maximum=20000,
-            )
-            pdf_text = await self._get_fetcher().fetch_ftc_pdf_excerpt(
-                item.url,
-                max_chars=max_chars,
-            )
-            if pdf_text:
-                item.excerpt = pdf_text
-        return item
-
-    # ---- FTC/FRC Rule Version Updates ----
+    # ---- FTC/FRC HTML-first Rule Version Updates ----
 
     def _rule_enabled(self, key: str) -> bool:
         cfg_key = "ftc_rules_enabled" if key == FTC_RULES_KEY else "frc_rules_enabled"
@@ -407,55 +539,186 @@ class UpdateWatcherPlugin(Star):
                 "enabled": self._rule_enabled(spec.key),
                 "page_url": spec.page_url,
                 "current_version": current[0].version if current else "",
+                "current_format": current[0].effective_format() if current else "",
+                "manual_url": current[0].manual_url if current else "",
+                "tu_pdf_url": current[0].tu_pdf_url if current else "",
                 "current_updated_at": current[0].fetched_at if current else 0,
                 "previous_version": previous[0].version if previous else "",
                 "pending_version": pending[0].version if pending else "",
                 "pending_from_version": pending[0].from_version if pending else "",
                 "pending_counts": pending[0].counts if pending else {},
+                "history_count": len(self._rule_store.list_history_versions(spec.key)),
+                "tu_archive_count": len(self._rule_store.list_tu_archives(spec.key)),
+                "diff_count": len(self._rule_store.list_diffs(spec.key)),
                 "last_checked_at": state.get("last_checked_at"),
                 "last_error": state.get("last_error", ""),
             })
         return rows
 
-    async def _fetch_rule_candidate(self, spec: RuleSourceSpec, current_meta: RuleVersionMeta | None, *, use_conditional: bool) -> dict[str, Any]:
+    async def _probe_frc_prefer_html(self, html_url: str, pdf_url: str) -> bool:
+        """Return True when FRC HTML exists and is at least as fresh as the official PDF."""
+        if not html_url:
+            return False
         fetcher = self._get_fetcher()
-        page_resp = await fetcher._request_get(spec.page_url, max_bytes=4 * 1024 * 1024)
-        page_resp.raise_for_status()
-        manual_url, hint = await asyncio.to_thread(discover_manual, spec, page_resp.text)
-        etag = current_meta.etag if (use_conditional and current_meta and current_meta.manual_url == manual_url) else ""
-        lm = current_meta.last_modified if (use_conditional and current_meta and current_meta.manual_url == manual_url) else ""
-        resp = await fetcher._request_get(manual_url, etag=etag, last_modified=lm, max_bytes=12 * 1024 * 1024)
+        try:
+            html_head = await fetcher._request_head(html_url)
+        except SSRFBlockedError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[%s] FRC HTML HEAD 探测失败，回退 PDF (%s: %s)", PLUGIN_NAME, type(exc).__name__, exc)
+            return False
+        if html_head.status_code != 200:
+            logger.info("[%s] FRC HTML 不可用（status=%s），回退 PDF。", PLUGIN_NAME, html_head.status_code)
+            return False
+
+        html_dt = parse_http_datetime(html_head.headers.get("last-modified", ""))
+        if pdf_url:
+            try:
+                pdf_head = await fetcher._request_head(pdf_url)
+                if pdf_head.status_code == 200:
+                    pdf_dt = parse_http_datetime(pdf_head.headers.get("last-modified", ""))
+                    if pdf_dt is not None and (html_dt is None or html_dt < pdf_dt):
+                        logger.info(
+                            "[%s] FRC HTML 更新时间（%s）早于 PDF（%s），自动回退 PDF。",
+                            PLUGIN_NAME,
+                            html_head.headers.get("last-modified", "未知"),
+                            pdf_head.headers.get("last-modified", "未知"),
+                        )
+                        return False
+            except SSRFBlockedError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[%s] FRC PDF HEAD 探测异常，继续尝试 HTML：%s", PLUGIN_NAME, exc)
+        return True
+
+    async def _download_and_parse_rule(
+        self,
+        spec: RuleSourceSpec,
+        target_url: str,
+        *,
+        expected_format: str,
+        hint: str,
+        tu_pdf_url: str,
+        current_meta: RuleVersionMeta | None,
+        use_conditional: bool,
+    ) -> dict[str, Any]:
+        fetcher = self._get_fetcher()
+        same_target = (
+            use_conditional
+            and current_meta is not None
+            and current_meta.manual_url == target_url
+            and current_meta.effective_format() == expected_format
+        )
+        etag = current_meta.etag if same_target else ""
+        lm = current_meta.last_modified if same_target else ""
+        resp = await fetcher._request_get(target_url, etag=etag, last_modified=lm, max_bytes=12 * 1024 * 1024)
         if resp.status_code == 304:
             return {
-                "not_modified": True, "status_code": 304, "manual_url": manual_url,
-                "etag": resp.headers.get("etag", etag), "last_modified": resp.headers.get("last-modified", lm),
+                "not_modified": True,
+                "status_code": 304,
+                "manual_url": target_url,
+                "etag": resp.headers.get("etag", etag),
+                "last_modified": resp.headers.get("last-modified", lm),
             }
         resp.raise_for_status()
         raw = resp.content
+        final_url = str(resp.url) or target_url
+        ct = resp.headers.get("content-type", "")
+        source_format = detect_source_format(raw, content_type=ct, url=final_url)
         sha = hashlib.sha256(raw).hexdigest()
-        if use_conditional and current_meta and current_meta.sha256 == sha:
+        if (
+            use_conditional
+            and current_meta is not None
+            and current_meta.sha256 == sha
+            and current_meta.manual_url == final_url
+            and current_meta.effective_format() == source_format
+        ):
             return {
-                "not_modified": True, "status_code": resp.status_code, "manual_url": manual_url,
-                "etag": resp.headers.get("etag", ""), "last_modified": resp.headers.get("last-modified", ""),
+                "not_modified": True,
+                "status_code": resp.status_code,
+                "manual_url": final_url,
+                "etag": resp.headers.get("etag", ""),
+                "last_modified": resp.headers.get("last-modified", ""),
             }
-        text = await asyncio.to_thread(extract_document_text, raw)
+        text = await asyncio.to_thread(extract_document_text, raw, content_type=ct)
         normalized = normalize_rule_text(text)
-        version = extract_version(text, hint=hint, raw_sha=sha)
-        first_lines = [line.strip() for line in normalized.splitlines()[:6] if line.strip()]
+        if len(normalized.strip()) < 10:
+            raise ValueError(f"解析到的规则文本为空（format={source_format}）")
+        version = extract_version(text, final_url=final_url, hint=hint, raw_sha=sha)
+        first_lines = [line.lstrip("# ").strip() for line in normalized.splitlines()[:6] if line.strip()]
         title = first_lines[0][:160] if first_lines else spec.label
         meta = RuleVersionMeta(
             source_key=spec.key,
             version=version,
-            manual_url=manual_url,
+            manual_url=final_url,
             etag=resp.headers.get("etag", ""),
             last_modified=resp.headers.get("last-modified", ""),
             sha256=sha,
             normalized_sha256=hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
-            fetched_at=time.time(),
+            fetched_at=self._now(),
             source_page_url=spec.page_url,
             title=title,
+            source_format=source_format,
+            tu_pdf_url=tu_pdf_url,
         )
-        return {"not_modified": False, "status_code": resp.status_code, "raw": raw, "normalized": normalized, "meta": meta}
+        return {
+            "not_modified": False,
+            "status_code": resp.status_code,
+            "raw": raw,
+            "normalized": normalized,
+            "meta": meta,
+        }
+
+    async def _fetch_rule_candidate(
+        self,
+        spec: RuleSourceSpec,
+        current_meta: RuleVersionMeta | None,
+        *,
+        use_conditional: bool,
+    ) -> dict[str, Any]:
+        fetcher = self._get_fetcher()
+        page_resp = await fetcher._request_get(spec.page_url, max_bytes=4 * 1024 * 1024)
+        page_resp.raise_for_status()
+        discovery = await asyncio.to_thread(discover_manual_details, spec, page_resp.text)
+
+        if spec.key == FTC_RULES_KEY:
+            target_url = discovery.html_url or discovery.pdf_url
+            return await self._download_and_parse_rule(
+                spec,
+                target_url,
+                expected_format="html" if target_url == discovery.html_url else "pdf",
+                hint=discovery.version_hint,
+                tu_pdf_url=discovery.tu_pdf_url,
+                current_meta=current_meta,
+                use_conditional=use_conditional,
+            )
+
+        # FRC: prefer HTML when present and >= PDF Last-Modified; automatically fall back to PDF.
+        if discovery.html_url and await self._probe_frc_prefer_html(discovery.html_url, discovery.pdf_url):
+            try:
+                return await self._download_and_parse_rule(
+                    spec,
+                    discovery.html_url,
+                    expected_format="html",
+                    hint=discovery.version_hint,
+                    tu_pdf_url=discovery.tu_pdf_url,
+                    current_meta=current_meta,
+                    use_conditional=use_conditional,
+                )
+            except SSRFBlockedError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - intentional fallback to official PDF
+                logger.warning("[%s] FRC HTML 拉取/解析失败，自动回退 PDF (%s: %s)", PLUGIN_NAME, type(exc).__name__, exc)
+
+        return await self._download_and_parse_rule(
+            spec,
+            discovery.pdf_url,
+            expected_format="pdf",
+            hint=discovery.version_hint,
+            tu_pdf_url=discovery.tu_pdf_url,
+            current_meta=current_meta,
+            use_conditional=use_conditional,
+        )
 
     async def _resolve_rule_provider_id(self, umo: str = "") -> str:
         """Follow the core-selected chat model for this target; fixed config is fallback."""
@@ -472,9 +735,9 @@ class UpdateWatcherPlugin(Star):
                         pid = await getter(umo)
                         if pid:
                             return str(pid)
-                    except Exception as exc:  # noqa: BLE001 - fall back to core default
+                    except Exception as exc:  # noqa: BLE001
                         logger.debug("[%s] 无法按目标解析当前对话模型：%s", PLUGIN_NAME, exc)
-                except Exception as exc:  # noqa: BLE001 - fall back to core default
+                except Exception as exc:  # noqa: BLE001
                     logger.debug("[%s] 无法按目标解析当前对话模型：%s", PLUGIN_NAME, exc)
             using = getattr(self.context, "get_using_provider_async", None)
             if callable(using):
@@ -488,7 +751,15 @@ class UpdateWatcherPlugin(Star):
                     logger.debug("[%s] 无法解析默认 chat provider：%s", PLUGIN_NAME, exc)
         return str(self.config.get("summary_provider_id", "") or "").strip()
 
-    async def _send_rule_bundle(self, sub: Subscription, spec: RuleSourceSpec, pending_meta: RuleVersionMeta, summary_text: str, used_ai: bool) -> bool:
+    async def _send_rule_bundle(
+        self,
+        sub: Subscription,
+        spec: RuleSourceSpec,
+        pending_meta: RuleVersionMeta,
+        summary_text: str,
+        used_ai: bool,
+    ) -> bool:
+        fmt = pending_meta.effective_format()
         lark_info = self._lark_target(sub.umo)
         if lark_info is not None:
             template = "green" if spec.key == FTC_RULES_KEY else "orange"
@@ -499,6 +770,8 @@ class UpdateWatcherPlugin(Star):
                 summary_text=summary_text,
                 counts=pending_meta.counts or {},
                 manual_url=pending_meta.manual_url,
+                tu_pdf_url=pending_meta.tu_pdf_url,
+                source_format=fmt,
                 template=template,
                 used_ai=used_ai,
             )
@@ -511,11 +784,20 @@ class UpdateWatcherPlugin(Star):
             summary_text=summary_text,
             counts=pending_meta.counts or {},
             manual_url=pending_meta.manual_url,
+            tu_pdf_url=pending_meta.tu_pdf_url,
+            source_format=fmt,
             used_ai=used_ai,
         )
         return await self._send_text(sub.umo, text)
 
-    async def _deliver_rule_pending(self, spec: RuleSourceSpec, store: RuleVersionStore, stats: dict[str, Any]) -> bool:
+    async def _deliver_rule_pending(
+        self,
+        spec: RuleSourceSpec,
+        store: RuleVersionStore,
+        stats: dict[str, Any],
+        *,
+        force_fetch: bool = False,
+    ) -> bool:
         pending = store.get_pending(spec.key)
         if pending is None:
             return True
@@ -526,6 +808,10 @@ class UpdateWatcherPlugin(Star):
         ]
         if not targets:
             return True
+        if not force_fetch and self._is_quiet_hours() and not bool(self.config.get("quiet_hours_bypass_rules", True)):
+            stats["rule_deferred"] = stats.get("rule_deferred", 0) + len(targets)
+            logger.info("[%s] 免打扰时段暂缓推送规则更新：%s %s", PLUGIN_NAME, spec.label, pending_meta.version)
+            return False
         try:
             diff = json.loads(Path(pending_meta.diff_json).read_text(encoding="utf-8")) if pending_meta.diff_json else {"counts": pending_meta.counts, "changes": []}
             if not isinstance(diff, dict):
@@ -538,13 +824,13 @@ class UpdateWatcherPlugin(Star):
         for sub in targets:
             if await self.store.is_delivered_to_sub(sub.id, item_id):
                 continue
-            can_send, reason = await self.store.can_deliver(sub.umo)
+            can_send, reason = await self.store.can_deliver(sub.umo, now=self._now())
             if not can_send:
                 stats["rule_deferred"] = stats.get("rule_deferred", 0) + 1
                 logger.debug("[%s] 规则更新跳过投递 %s（%s）", PLUGIN_NAME, _mask_target(sub.umo), reason)
                 all_complete = False
                 continue
-            provider_id = await self._resolve_rule_provider_id(sub.umo) if bool(self.config.get("enable_llm_summary", True)) else ""
+            provider_id = await self._resolve_rule_provider_id(sub.umo) if (bool(self.config.get("enable_llm_summary", True)) and sub.summary_enabled) else ""
             try:
                 summary_text, used_ai = await summarize_rule_diff(
                     self.context, diff,
@@ -558,15 +844,15 @@ class UpdateWatcherPlugin(Star):
                     raise RuntimeError("send returned False")
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
-                outcome = await self.store.record_delivery_failure(sub.umo, err_msg, max_failures=max_failures)
+                outcome = await self.store.record_delivery_failure(sub.umo, err_msg, max_failures=max_failures, now=self._now())
                 stats["failed_sends"] += 1
                 stats["errors"].append(f"send:{_mask_target(sub.umo)}: {err_msg}")
-                await self.store.update_sub_checked(sub.id, err_msg)
+                await self.store.update_sub_checked(sub.id, err_msg, now=self._now())
                 if outcome.should_send_warning:
                     await self._notify_admin_breaker(sub.umo, outcome.consecutive_failures, err_msg)
                 all_complete = False
                 continue
-            await self.store.record_delivery_success(sub.umo)
+            await self.store.record_delivery_success(sub.umo, now=self._now())
             await self.store.record_seen_item(
                 source_key=spec.key, item_id=item_id,
                 title=f"{spec.label} {pending_meta.from_version} → {pending_meta.version}",
@@ -588,10 +874,10 @@ class UpdateWatcherPlugin(Star):
             store = self._rule_store
             pending = store.get_pending(spec.key)
             if pending is not None:
-                if await self._deliver_rule_pending(spec, store, stats):
+                if await self._deliver_rule_pending(spec, store, stats, force_fetch=force_fetch):
                     store.promote_pending(spec.key)
                 else:
-                    store.save_state(spec.key, last_checked_at=time.time(), last_error="规则更新通知尚未投递完成")
+                    store.save_state(spec.key, last_checked_at=self._now(), last_error="规则更新通知尚未投递完成")
                     continue
             current = store.get_current(spec.key)
             current_meta = current[0] if current is not None else None
@@ -601,24 +887,34 @@ class UpdateWatcherPlugin(Star):
                 err_msg = f"{type(exc).__name__}: {exc}"
                 stats["errors"].append(f"rule:{spec.key}: {err_msg}")
                 logger.warning("[%s] %s 规则抓取失败：%s", PLUGIN_NAME, spec.label, err_msg)
-                store.save_state(spec.key, last_checked_at=time.time(), last_error=err_msg[:500])
+                store.save_state(spec.key, last_checked_at=self._now(), last_error=err_msg[:500])
                 continue
             if candidate.get("not_modified"):
-                store.save_state(spec.key, last_checked_at=time.time(), last_status=candidate.get("status_code"), last_error="")
+                store.save_state(spec.key, last_checked_at=self._now(), last_status=candidate.get("status_code"), last_error="")
                 continue
             meta: RuleVersionMeta = candidate["meta"]
             raw: bytes = candidate["raw"]
             normalized: str = candidate["normalized"]
             if current is None:
-                # First-ever baseline is completely silent (no notification, no diff).
                 store.save_current(spec.key, raw, normalized, meta, keep_previous=False)
-                store.save_state(spec.key, last_checked_at=time.time(), last_status=candidate.get("status_code"), last_error="")
+                store.save_state(spec.key, last_checked_at=self._now(), last_status=candidate.get("status_code"), last_error="")
                 stats["rule_baselines"] += 1
-                logger.info("[%s] 已静默建立 %s 规则基线：%s", PLUGIN_NAME, spec.label, meta.version)
+                logger.info("[%s] 已静默建立 %s 规则基线：%s (%s)", PLUGIN_NAME, spec.label, meta.version, meta.effective_format())
                 continue
             old_meta, old_normalized = current
+            if old_meta.effective_format() != meta.effective_format():
+                # Format switched (e.g. legacy PDF -> HTML, or FRC HTML <-> PDF fallback):
+                # silently rebuild baseline to prevent format-noise false diffs.
+                store.save_current(spec.key, raw, normalized, meta, keep_previous=False)
+                store.save_state(spec.key, last_checked_at=self._now(), last_status=candidate.get("status_code"), last_error="")
+                stats["rule_baselines"] += 1
+                logger.info(
+                    "[%s] %s 手册格式由 %s 切换为 %s，已静默重建基线（%s），不产生跨格式假差异。",
+                    PLUGIN_NAME, spec.label, old_meta.effective_format(), meta.effective_format(), meta.version,
+                )
+                continue
             if meta.version == old_meta.version and meta.sha256 == old_meta.sha256:
-                store.save_state(spec.key, last_checked_at=time.time(), last_status=candidate.get("status_code"), last_error="")
+                store.save_state(spec.key, last_checked_at=self._now(), last_status=candidate.get("status_code"), last_error="")
                 continue
             try:
                 diff = await asyncio.to_thread(compute_rule_diff, old_normalized, normalized)
@@ -626,15 +922,21 @@ class UpdateWatcherPlugin(Star):
                 err_msg = f"{type(exc).__name__}: {exc}"
                 stats["errors"].append(f"rule:{spec.key}: {err_msg}")
                 logger.warning("[%s] %s 规则差异计算失败，保留旧基线：%s", PLUGIN_NAME, spec.label, err_msg)
-                store.save_state(spec.key, last_checked_at=time.time(), last_status=candidate.get("status_code"), last_error=err_msg[:500])
+                store.save_state(spec.key, last_checked_at=self._now(), last_status=candidate.get("status_code"), last_error=err_msg[:500])
                 continue
             if not diff.get("has_changes"):
-                # Comparable versions but no textual rule change: update baseline silently.
                 store.save_current(spec.key, raw, normalized, meta, keep_previous=True)
-                store.save_state(spec.key, last_checked_at=time.time(), last_status=candidate.get("status_code"), last_error="")
+                store.save_state(spec.key, last_checked_at=self._now(), last_status=candidate.get("status_code"), last_error="")
                 logger.info("[%s] %s %s→%s 无规则文本差异，已静默更新本地版本。", PLUGIN_NAME, spec.label, old_meta.version, meta.version)
                 continue
-            report = render_diff_markdown(diff, source_label=spec.label, old_version=old_meta.version, new_version=meta.version)
+            report = render_diff_markdown(
+                diff,
+                source_label=spec.label,
+                old_version=old_meta.version,
+                new_version=meta.version,
+                manual_url=meta.manual_url,
+                tu_pdf_url=meta.tu_pdf_url,
+            )
             diff_paths = store.save_diff(spec.key, old_meta.version, meta.version, diff, report)
             stats["rule_updates_detected"] += 1
             targets = [
@@ -642,9 +944,8 @@ class UpdateWatcherPlugin(Star):
                 if s.source_type == spec.key or s.source_key == spec.key
             ]
             if not targets:
-                # No manually selected targets yet: keep everything local and silent.
                 store.save_current(spec.key, raw, normalized, meta, keep_previous=True)
-                store.save_state(spec.key, last_checked_at=time.time(), last_status=candidate.get("status_code"), last_error="")
+                store.save_state(spec.key, last_checked_at=self._now(), last_status=candidate.get("status_code"), last_error="")
                 logger.info("[%s] %s %s→%s 已生成差异报告，但暂无推送目标，未发送通知。", PLUGIN_NAME, spec.label, old_meta.version, meta.version)
                 continue
             pending_meta = replace(
@@ -655,43 +956,223 @@ class UpdateWatcherPlugin(Star):
                 counts=diff.get("counts") or {},
             )
             store.save_pending(spec.key, raw, normalized, pending_meta)
-            store.save_state(spec.key, last_checked_at=time.time(), last_status=candidate.get("status_code"), last_error="")
-            if await self._deliver_rule_pending(spec, store, stats):
+            store.save_state(spec.key, last_checked_at=self._now(), last_status=candidate.get("status_code"), last_error="")
+            if await self._deliver_rule_pending(spec, store, stats, force_fetch=force_fetch):
                 store.promote_pending(spec.key)
             logger.info("[%s] %s 新版本 %s→%s 检测到 %d 条规则差异。", PLUGIN_NAME, spec.label, old_meta.version, meta.version, int(diff.get("total") or 0))
 
-    @staticmethod
-    def _serialize_items(items: list[FeedItem]) -> list[dict[str, Any]]:
-        return [
-            {
-                "source_key": it.source_key, "item_id": it.item_id, "title": it.title,
-                "url": it.url, "version": it.version, "published_at": it.published_at,
-                "content_hash": it.content_hash, "excerpt": it.excerpt,
-                "category": it.category, "image_url": it.image_url,
+    # ---- Historical TU PDF Backfill & On-Demand AI Analysis ----
+
+    async def backfill_rule_history(
+        self,
+        source_key: str | None = None,
+        *,
+        with_ai: bool = False,
+        umo: str = "",
+    ) -> dict[str, Any]:
+        """Manually backfill historical Team Update PDFs into local ``tu_archive`` without pushing to chats."""
+        async with self._backfill_lock:
+            if not self._initialized:
+                await self.store.initialize()
+                self._initialized = True
+            fetcher = self._get_fetcher()
+            keys = [source_key] if source_key in RULE_SOURCE_KEYS else list(RULE_SOURCE_KEYS)
+            summary: dict[str, Any] = {
+                "ok": True,
+                "sources": {},
+                "archived": 0,
+                "skipped": 0,
+                "analyzed": 0,
+                "failed": 0,
+                "errors": [],
             }
-            for it in items
-        ]
+            for key in keys:
+                spec = RULE_SOURCE_SPECS[key]
+                src_res: dict[str, Any] = {
+                    "archived": 0, "skipped": 0, "analyzed": 0, "failed": 0, "used_combined": False, "errors": [],
+                }
+                try:
+                    page_resp = await fetcher._request_get(spec.page_url, max_bytes=4 * 1024 * 1024)
+                    page_resp.raise_for_status()
+                    discovery = await asyncio.to_thread(discover_manual_details, spec, page_resp.text)
+                except Exception as exc:  # noqa: BLE001
+                    err = f"{spec.key}: {type(exc).__name__}: {exc}"
+                    src_res["errors"].append(err)
+                    src_res["failed"] += 1
+                    summary["failed"] += 1
+                    summary["errors"].append(err)
+                    summary["sources"][key] = src_res
+                    continue
+
+                missing_tus: list[tuple[str, str]] = []
+                provider_id = (await self._resolve_rule_provider_id(umo)) if (with_ai and bool(self.config.get("enable_llm_summary", True))) else ""
+
+                for tu_label, tu_url in discovery.tu_links:
+                    if self._rule_store.has_tu_archive(key, tu_label):
+                        if with_ai:
+                            existing = self._rule_store.get_tu_archive(key, tu_label)
+                            if existing and not existing.get("ai_summary"):
+                                text_sum, used_ai = await summarize_tu_archive_entry(
+                                    self.context,
+                                    source_label=spec.label,
+                                    tu_version=tu_label,
+                                    markdown_text=str(existing.get("markdown") or ""),
+                                    provider_id=provider_id,
+                                )
+                                self._rule_store.update_tu_archive_summary(key, tu_label, text_sum, used_ai=used_ai)
+                                src_res["analyzed"] += 1
+                                summary["analyzed"] += 1
+                        src_res["skipped"] += 1
+                        summary["skipped"] += 1
+                        continue
+                    try:
+                        resp = await fetcher._request_get(tu_url, max_bytes=8 * 1024 * 1024)
+                        raw = resp.content
+                        if not raw.startswith(b"%PDF-"):
+                            raise ValueError("响应不是有效的 PDF 文件")
+                        pdf_text = await asyncio.to_thread(extract_pdf_text, raw)
+                        normalized = normalize_rule_text(pdf_text)
+                        ai_text, used_ai = "", False
+                        if with_ai:
+                            ai_text, used_ai = await summarize_tu_archive_entry(
+                                self.context,
+                                source_label=spec.label,
+                                tu_version=tu_label,
+                                markdown_text=normalized,
+                                provider_id=provider_id,
+                            )
+                            src_res["analyzed"] += 1
+                            summary["analyzed"] += 1
+                        self._rule_store.save_tu_archive(
+                            key,
+                            tu_label,
+                            pdf_url=str(resp.url) or tu_url,
+                            markdown=normalized,
+                            ai_summary=ai_text,
+                            used_ai=used_ai,
+                            from_combined=False,
+                        )
+                        src_res["archived"] += 1
+                        summary["archived"] += 1
+                    except SSRFBlockedError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("[%s] 往期 %s %s 拉取失败，记入 Combined 兜底：%s", PLUGIN_NAME, key, tu_label, exc)
+                        missing_tus.append((tu_label, tu_url))
+
+                # Combined PDF fallback for missing individual TU PDFs (especially FRC).
+                if (missing_tus or not discovery.tu_links) and discovery.combined_tu_url:
+                    try:
+                        c_resp = await fetcher._request_get(discovery.combined_tu_url, max_bytes=12 * 1024 * 1024)
+                        c_raw = c_resp.content
+                        if not c_raw.startswith(b"%PDF-"):
+                            raise ValueError("Combined 响应不是有效的 PDF")
+                        c_text = await asyncio.to_thread(extract_pdf_text, c_raw)
+                        sections = await asyncio.to_thread(split_combined_tu_text, c_text)
+                        target_labels = [lbl for lbl, _ in missing_tus] if missing_tus else sorted(sections.keys())
+                        for tu_label in target_labels:
+                            if self._rule_store.has_tu_archive(key, tu_label):
+                                continue
+                            body = sections.get(tu_label, "")
+                            if not body:
+                                src_res["failed"] += 1
+                                summary["failed"] += 1
+                                continue
+                            ai_text, used_ai = "", False
+                            if with_ai:
+                                ai_text, used_ai = await summarize_tu_archive_entry(
+                                    self.context,
+                                    source_label=spec.label,
+                                    tu_version=tu_label,
+                                    markdown_text=body,
+                                    provider_id=provider_id,
+                                )
+                                src_res["analyzed"] += 1
+                                summary["analyzed"] += 1
+                            self._rule_store.save_tu_archive(
+                                key,
+                                tu_label,
+                                pdf_url=discovery.combined_tu_url,
+                                markdown=body,
+                                ai_summary=ai_text,
+                                used_ai=used_ai,
+                                from_combined=True,
+                            )
+                            src_res["archived"] += 1
+                            summary["archived"] += 1
+                            src_res["used_combined"] = True
+                    except SSRFBlockedError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        err = f"{key}:combined: {type(exc).__name__}: {exc}"
+                        src_res["errors"].append(err)
+                        src_res["failed"] += len(missing_tus) or 1
+                        summary["failed"] += len(missing_tus) or 1
+                        summary["errors"].append(err)
+                elif missing_tus:
+                    src_res["failed"] += len(missing_tus)
+                    summary["failed"] += len(missing_tus)
+
+                summary["sources"][key] = src_res
+            return summary
+
+    async def analyze_tu_archive(self, source_key: str, tu_version: str, *, umo: str = "") -> dict[str, Any]:
+        """Generate (or return cached) AI Chinese summary for one archived TU entry."""
+        spec = RULE_SOURCE_SPECS[source_key]
+        label = normalize_tu_label(tu_version)
+        entry = self._rule_store.get_tu_archive(source_key, label)
+        if entry is None:
+            raise KeyError(f"未找到已归档的 {source_key} {label}")
+        provider_id = (await self._resolve_rule_provider_id(umo)) if bool(self.config.get("enable_llm_summary", True)) else ""
+        text_sum, used_ai = await summarize_tu_archive_entry(
+            self.context,
+            source_label=spec.label,
+            tu_version=label,
+            markdown_text=str(entry.get("markdown") or ""),
+            provider_id=provider_id,
+        )
+        updated = self._rule_store.update_tu_archive_summary(source_key, label, text_sum, used_ai=used_ai)
+        return updated or {**entry, "ai_summary": text_sum, "used_ai": used_ai}
+
+    # ---- Item Serialization & Delivery ----
 
     @staticmethod
-    def _deserialize_items(rows: list[dict[str, Any]]) -> list[FeedItem]:
+    def _serialize_item(it: FeedItem) -> dict[str, Any]:
+        return {
+            "source_key": it.source_key, "item_id": it.item_id, "title": it.title,
+            "url": it.url, "version": it.version, "published_at": it.published_at,
+            "content_hash": it.content_hash, "excerpt": it.excerpt,
+            "category": it.category, "image_url": it.image_url,
+        }
+
+    @classmethod
+    def _serialize_items(cls, items: list[FeedItem]) -> list[dict[str, Any]]:
+        return [cls._serialize_item(it) for it in items]
+
+    @staticmethod
+    def _deserialize_item(row: dict[str, Any]) -> FeedItem | None:
+        if not isinstance(row, dict) or not row.get("item_id"):
+            return None
+        return FeedItem(
+            source_key=str(row.get("source_key") or ""),
+            item_id=str(row.get("item_id") or ""),
+            title=str(row.get("title") or ""),
+            url=str(row.get("url") or ""),
+            version=str(row.get("version") or ""),
+            published_at=str(row.get("published_at") or ""),
+            content_hash=str(row.get("content_hash") or ""),
+            excerpt=str(row.get("excerpt") or ""),
+            category=str(row.get("category") or ""),
+            image_url=str(row.get("image_url") or ""),
+        )
+
+    @classmethod
+    def _deserialize_items(cls, rows: list[dict[str, Any]]) -> list[FeedItem]:
         items: list[FeedItem] = []
         for row in rows:
-            if not isinstance(row, dict) or not row.get("item_id"):
-                continue
-            items.append(
-                FeedItem(
-                    source_key=str(row.get("source_key") or ""),
-                    item_id=str(row.get("item_id") or ""),
-                    title=str(row.get("title") or ""),
-                    url=str(row.get("url") or ""),
-                    version=str(row.get("version") or ""),
-                    published_at=str(row.get("published_at") or ""),
-                    content_hash=str(row.get("content_hash") or ""),
-                    excerpt=str(row.get("excerpt") or ""),
-                    category=str(row.get("category") or ""),
-                    image_url=str(row.get("image_url") or ""),
-                )
-            )
+            item = cls._deserialize_item(row)
+            if item is not None:
+                items.append(item)
         return items
 
     def _lark_target(self, umo: str) -> tuple[Any, str, str] | None:
@@ -704,7 +1185,7 @@ class UpdateWatcherPlugin(Star):
             return None
         try:
             platform = getter(platform_id)
-        except Exception as exc:  # noqa: BLE001 - console/network optional
+        except Exception as exc:  # noqa: BLE001
             logger.debug("[%s] 获取平台实例失败: %s", PLUGIN_NAME, exc)
             return None
         if platform is None:
@@ -783,8 +1264,8 @@ class UpdateWatcherPlugin(Star):
                 logger.warning("[%s] 飞书卡片消息发送失败 (%s): %s", PLUGIN_NAME, getattr(send_resp, "code", "?"), getattr(send_resp, "msg", ""))
                 return False
             return True
-        except Exception as exc:  # noqa: BLE001 - fall back to plain text
-            logger.warning("[%s] 飞书卡片发送异常，将回退纯文本：%s", PLUGIN_NAME, exc)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[%s] 飞书卡片投递异常，将回退纯文本 (%s: %s)", PLUGIN_NAME, type(exc).__name__, exc)
             return False
 
     async def _send_update_bundle(
@@ -792,29 +1273,107 @@ class UpdateWatcherPlugin(Star):
         sub: Subscription,
         rows: list[tuple[FeedItem, SummaryResult]],
         remaining: int,
+        *,
+        force_digest: bool = False,
+        title_suffix: str = "更新摘要",
     ) -> bool:
         source_name = sub.name or sub.source_key
         lark_info = self._lark_target(sub.umo)
         if lark_info is not None:
             cover_key = ""
-            if len(rows) == 1 and rows[0][0].image_url:
+            first_img = next((it.image_url for it, _ in rows if it.image_url), "")
+            if first_img:
                 try:
-                    cover_key = await self._upload_lark_cover(lark_info[0], rows[0][0].image_url)
-                except Exception as exc:  # noqa: BLE001 - cover is optional
-                    logger.warning("[%s] 封面图处理失败，卡片将不带封面：%s", PLUGIN_NAME, exc)
-            if len(rows) == 1:
+                    cover_key = await self._upload_lark_cover(lark_info[0], first_img)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[%s] 封面图抓取/上传失败，跳过封面: %s", PLUGIN_NAME, exc)
+            if len(rows) == 1 and not force_digest:
                 card = build_item_card(
                     rows[0][0], rows[0][1], source_name=source_name,
                     cover_image_key=cover_key, remaining=remaining,
                 )
             else:
                 card = build_digest_card(
-                    rows, source_name=source_name, remaining=remaining, cover_image_key=cover_key,
+                    rows, source_name=source_name, remaining=remaining,
+                    cover_image_key=cover_key, title_suffix=title_suffix,
                 )
             if await self._send_lark_card(lark_info, sub.umo, card):
                 return True
         text = build_items_text(rows, source_name=source_name, remaining=remaining)
         return await self._send_text(sub.umo, text)
+
+    async def _flush_quiet_queue(
+        self,
+        stats: dict[str, Any],
+        *,
+        umo: str | None = None,
+        source_key: str | None = None,
+        global_llm: bool,
+        provider_id: str,
+        max_source_chars: int,
+        max_failures: int,
+        max_per_poll: int,
+    ) -> None:
+        queued = await self.store.list_quiet_queue()
+        if not queued:
+            return
+        by_sub: dict[int, list[dict[str, Any]]] = {}
+        for row in queued:
+            by_sub.setdefault(row["sub_id"], []).append(row)
+
+        for sub_id, q_rows in by_sub.items():
+            sub = await self.store.get_subscription(sub_id)
+            if sub is None or not sub.enabled:
+                continue
+            if umo and sub.umo != umo:
+                continue
+            if source_key and sub.source_key != source_key:
+                continue
+            can_send, reason = await self.store.can_deliver(sub.umo, now=self._now())
+            if not can_send:
+                stats["skipped_breaker"] += 1
+                logger.debug("[%s] 免打扰补发跳过 %s：%s", PLUGIN_NAME, _mask_target(sub.umo), reason)
+                continue
+
+            items = [it for it in (self._deserialize_item(r["payload"]) for r in q_rows) if it is not None]
+            if not items:
+                await self.store.delete_quiet_items(sub_id, [r["item_id"] for r in q_rows])
+                continue
+            to_send = items[:max_per_poll]
+            overflow = items[max_per_poll:]
+            rows: list[tuple[FeedItem, SummaryResult]] = []
+            try:
+                for item in to_send:
+                    summary = await summarize_item_structured(
+                        self.context, item,
+                        source_name=sub.name or sub.source_key,
+                        enable_llm=global_llm and sub.summary_enabled,
+                        provider_id=provider_id,
+                        max_source_chars=max_source_chars,
+                    )
+                    rows.append((item, summary))
+                sent = await self._send_update_bundle(
+                    sub, rows, len(overflow), force_digest=True, title_suffix="免打扰时段汇总",
+                )
+                if not sent:
+                    raise RuntimeError("send returned False")
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                outcome = await self.store.record_delivery_failure(sub.umo, err_msg, max_failures=max_failures, now=self._now())
+                stats["failed_sends"] += 1
+                stats["errors"].append(f"quiet_flush:{_mask_target(sub.umo)}: {err_msg}")
+                if outcome.should_send_warning:
+                    await self._notify_admin_breaker(sub.umo, outcome.consecutive_failures, err_msg)
+                continue
+
+            await self.store.record_delivery_success(sub.umo, now=self._now())
+            sent_ids: list[str] = []
+            for item, _ in rows:
+                await self.store.mark_delivered(sub.id, item.item_id)
+                sent_ids.append(item.item_id)
+                stats["sent_items"] += 1
+                stats["quiet_flushed"] += 1
+            await self.store.delete_quiet_items(sub.id, sent_ids)
 
     async def poll_once(
         self,
@@ -833,17 +1392,16 @@ class UpdateWatcherPlugin(Star):
             retention_days = _safe_int(self.config.get("seen_retention_days", 90), 90, minimum=1, maximum=3650)
             await self.store.prune_old_items(retention_days)
 
-            subs = await self.store.list_subscriptions(umo=umo, enabled_only=True)
+            all_subs = await self.store.list_subscriptions(umo=umo, enabled_only=True)
             if source_key:
-                subs = [s for s in subs if s.source_key == source_key]
-            # Rule-version subscriptions are delivered by the rule poller below.
-            subs = [s for s in subs if s.source_type not in RULE_SOURCE_KEYS]
+                all_subs = [s for s in all_subs if s.source_key == source_key]
 
             seed_first = (
                 bool(self.config.get("seed_on_first_run", True))
                 if seed_only_override is None
                 else bool(seed_only_override)
             )
+            global_interval = _safe_int(self.config.get("poll_interval_minutes", 30), 30, minimum=5, maximum=1440)
             max_failures = _safe_int(self.config.get("max_failures_before_trip", 5), 5, minimum=1, maximum=20)
             max_per_poll = _safe_int(self.config.get("max_items_per_poll_per_sub", 5), 5, minimum=1, maximum=20)
             global_llm = bool(self.config.get("enable_llm_summary", True))
@@ -851,6 +1409,7 @@ class UpdateWatcherPlugin(Star):
             max_source_chars = _safe_int(
                 self.config.get("summary_max_source_chars", 5000), 5000, minimum=500, maximum=20000
             )
+            in_quiet = (not force_fetch) and self._is_quiet_hours()
 
             stats: dict[str, Any] = {
                 "checked_subs": 0,
@@ -858,6 +1417,11 @@ class UpdateWatcherPlugin(Star):
                 "seeded_items": 0,
                 "sent_items": 0,
                 "deferred_items": 0,
+                "filtered_items": 0,
+                "quiet_queued": 0,
+                "quiet_flushed": 0,
+                "skipped_interval": 0,
+                "skipped_deprecated": 0,
                 "failed_sends": 0,
                 "skipped_breaker": 0,
                 "rule_sources_checked": 0,
@@ -869,7 +1433,35 @@ class UpdateWatcherPlugin(Star):
                 "latest_by_source": {},
             }
 
-            # Group subscriptions by canonical source_key so each source is fetched once per cycle.
+            if not in_quiet:
+                await self._flush_quiet_queue(
+                    stats,
+                    umo=umo,
+                    source_key=source_key,
+                    global_llm=global_llm,
+                    provider_id=provider_id,
+                    max_source_chars=max_source_chars,
+                    max_failures=max_failures,
+                    max_per_poll=max_per_poll,
+                )
+
+            # Separate normal feed subscriptions; safely skip deprecated legacy rows (e.g. ftc_gm).
+            subs: list[Subscription] = []
+            for s in all_subs:
+                if s.source_type in RULE_SOURCE_KEYS:
+                    continue
+                if s.source_type not in SUPPORTED_SOURCE_TYPES:
+                    stats["skipped_deprecated"] += 1
+                    logger.warning(
+                        "[%s] 跳过已移除/不支持的订阅 #%d（source_type=%s，%s）；请在控制台迁移或删除。",
+                        PLUGIN_NAME, s.id, s.source_type, s.source_key,
+                    )
+                    continue
+                if not force_fetch and not self._is_sub_due(s, global_interval):
+                    stats["skipped_interval"] += 1
+                    continue
+                subs.append(s)
+
             by_source: dict[str, list[Subscription]] = {}
             for sub in subs:
                 by_source.setdefault(sub.source_key, []).append(sub)
@@ -888,18 +1480,17 @@ class UpdateWatcherPlugin(Star):
                     stats["errors"].append(f"{skey}: {err_msg}")
                     logger.warning("[%s] 抓取源 %s 失败：%s", PLUGIN_NAME, skey, err_msg)
                     state = await self.store.get_source_state(skey)
-                    state.last_checked_at = time.time()
+                    state.last_checked_at = self._now()
                     state.last_error = err_msg
                     await self.store.save_source_state(state)
                     for sub in group_subs:
-                        await self.store.update_sub_checked(sub.id, err_msg)
+                        await self.store.update_sub_checked(sub.id, err_msg, now=self._now())
                     continue
 
                 group_complete = True
                 if result.not_modified:
                     snapshot = await self.store.get_source_snapshot(skey)
                     if not snapshot:
-                        # No persisted items yet: never let a 304 hide pending deliveries.
                         try:
                             full = await self._fetch_for_source(rep, use_conditional=False)
                             if not full.not_modified:
@@ -921,9 +1512,6 @@ class UpdateWatcherPlugin(Star):
                 if items:
                     stats["latest_by_source"][skey] = items[0]
 
-                # Cache enriched excerpts per poll cycle so multiple groups don't re-download PDFs.
-                enriched_cache: dict[str, FeedItem] = {}
-
                 for sub in group_subs:
                     stats["checked_subs"] += 1
                     if not sub.baseline_seeded and seed_first:
@@ -943,10 +1531,21 @@ class UpdateWatcherPlugin(Star):
                         )
                         continue
 
-                    # Identify items not yet delivered to this specific subscription.
                     pending: list[FeedItem] = []
                     for item in items:
                         if await self.store.is_delivered_to_sub(sub.id, item.item_id):
+                            continue
+                        if await self.store.is_quiet_queued(sub.id, item.item_id):
+                            continue
+                        if not _matches_keywords(item, sub.include_keywords, sub.exclude_keywords):
+                            await self.store.record_seen_item(
+                                source_key=item.source_key, item_id=item.item_id,
+                                title=item.title, url=item.url, version=item.version,
+                                published_at=item.published_at, content_hash=item.content_hash,
+                                excerpt=item.excerpt,
+                            )
+                            await self.store.mark_delivered(sub.id, item.item_id)
+                            stats["filtered_items"] += 1
                             continue
                         pending.append(item)
 
@@ -954,17 +1553,27 @@ class UpdateWatcherPlugin(Star):
                         if not sub.baseline_seeded:
                             await self.store.mark_baseline_seeded(sub.id)
                         else:
-                            await self.store.update_sub_checked(sub.id, "")
+                            await self.store.update_sub_checked(sub.id, "", now=self._now())
                         continue
 
-                    can_send, reason = await self.store.can_deliver(sub.umo)
+                    if in_quiet:
+                        for item in pending:
+                            await self.store.record_seen_item(
+                                source_key=item.source_key, item_id=item.item_id,
+                                title=item.title, url=item.url, version=item.version,
+                                published_at=item.published_at, content_hash=item.content_hash,
+                                excerpt=item.excerpt,
+                            )
+                            if await self.store.enqueue_quiet_item(sub.id, item.source_key, item.item_id, self._serialize_item(item)):
+                                stats["quiet_queued"] += 1
+                        await self.store.update_sub_checked(sub.id, "", now=self._now())
+                        continue
+
+                    can_send, reason = await self.store.can_deliver(sub.umo, now=self._now())
                     if not can_send:
                         stats["skipped_breaker"] += 1
                         group_complete = False
-                        logger.debug(
-                            "[%s] 跳过投递 %s（%s）：%s",
-                            PLUGIN_NAME, _mask_target(sub.umo), sub.source_key, reason,
-                        )
+                        logger.debug("[%s] 跳过投递 %s（%s）：%s", PLUGIN_NAME, _mask_target(sub.umo), sub.source_key, reason)
                         continue
 
                     to_send = pending[:max_per_poll]
@@ -972,35 +1581,31 @@ class UpdateWatcherPlugin(Star):
                     rows: list[tuple[FeedItem, SummaryResult]] = []
                     try:
                         for item in to_send:
-                            cur_item = enriched_cache.get(item.item_id)
-                            if cur_item is None:
-                                cur_item = await self._enrich_item_if_needed(item)
-                                enriched_cache[item.item_id] = cur_item
                             summary = await summarize_item_structured(
-                                self.context, cur_item,
+                                self.context, item,
                                 source_name=sub.name or sub.source_key,
                                 enable_llm=global_llm and sub.summary_enabled,
                                 provider_id=provider_id,
                                 max_source_chars=max_source_chars,
                             )
-                            rows.append((cur_item, summary))
+                            rows.append((item, summary))
                         sent = await self._send_update_bundle(sub, rows, len(overflow))
                         if not sent:
                             raise RuntimeError("send returned False")
                     except Exception as exc:
                         err_msg = f"{type(exc).__name__}: {exc}"
                         outcome = await self.store.record_delivery_failure(
-                            sub.umo, err_msg, max_failures=max_failures,
+                            sub.umo, err_msg, max_failures=max_failures, now=self._now(),
                         )
                         stats["failed_sends"] += 1
                         stats["errors"].append(f"send:{_mask_target(sub.umo)}: {err_msg}")
-                        await self.store.update_sub_checked(sub.id, err_msg)
+                        await self.store.update_sub_checked(sub.id, err_msg, now=self._now())
                         if outcome.should_send_warning:
                             await self._notify_admin_breaker(sub.umo, outcome.consecutive_failures, err_msg)
                         group_complete = False
                         continue
 
-                    await self.store.record_delivery_success(sub.umo)
+                    await self.store.record_delivery_success(sub.umo, now=self._now())
                     for cur_item, _summary in rows:
                         await self.store.record_seen_item(
                             source_key=cur_item.source_key, item_id=cur_item.item_id,
@@ -1012,35 +1617,24 @@ class UpdateWatcherPlugin(Star):
                         stats["sent_items"] += 1
 
                     if overflow:
-                        # Keep overflow undelivered (顺延待推) and visible in the digest.
                         stats["deferred_items"] += len(overflow)
                         group_complete = False
-                        await self.store.update_sub_checked(sub.id, "")
-                        logger.info(
-                            "[%s] %s 单轮达到推送上限，另有 %d 条顺延到下一轮。",
-                            PLUGIN_NAME, _mask_target(sub.umo), len(overflow),
-                        )
+                        await self.store.update_sub_checked(sub.id, "", now=self._now())
                     elif not sub.baseline_seeded:
                         await self.store.mark_baseline_seeded(sub.id)
                     else:
-                        await self.store.update_sub_checked(sub.id, "")
+                        await self.store.update_sub_checked(sub.id, "", now=self._now())
 
-                # Commit source state only after baseline/delivery succeeded for every sub.
+                state = await self.store.get_source_state(skey)
                 if group_complete:
-                    state = await self.store.get_source_state(skey)
                     state.etag = result.etag or state.etag
                     state.last_modified = result.last_modified or state.last_modified
                     if result.content_hash:
                         state.last_content_hash = result.content_hash
-                    state.last_checked_at = time.time()
-                    state.last_status = result.status_code
                     state.last_error = ""
-                    await self.store.save_source_state(state)
-                else:
-                    state = await self.store.get_source_state(skey)
-                    state.last_checked_at = time.time()
-                    state.last_status = result.status_code
-                    await self.store.save_source_state(state)
+                state.last_checked_at = self._now()
+                state.last_status = result.status_code
+                await self.store.save_source_state(state)
 
             await self._poll_rule_sources(stats, source_key=source_key, force_fetch=force_fetch)
             return stats
@@ -1060,6 +1654,9 @@ class UpdateWatcherPlugin(Star):
             "summary_enabled": sub.summary_enabled,
             "enabled": sub.enabled,
             "baseline_seeded": sub.baseline_seeded,
+            "include_keywords": list(sub.include_keywords),
+            "exclude_keywords": list(sub.exclude_keywords),
+            "poll_interval_minutes": sub.poll_interval_minutes,
             "last_checked_at": sub.last_checked_at,
             "last_error": sub.last_error,
         }
@@ -1086,12 +1683,15 @@ class UpdateWatcherPlugin(Star):
             (f"/{PLUGIN_NAME}/trigger", self.api_trigger, ["POST"], "手动触发检查"),
             (f"/{PLUGIN_NAME}/reset", self.api_reset, ["POST"], "复位投递熔断"),
             (f"/{PLUGIN_NAME}/history", self.api_history, ["GET"], "投递历史"),
-            (f"/{PLUGIN_NAME}/rule_diff", self.api_rule_diff, ["GET"], "最近一次规则差异报告"),
+            (f"/{PLUGIN_NAME}/rule_diff", self.api_rule_diff, ["GET"], "规则差异报告"),
+            (f"/{PLUGIN_NAME}/rule_timeline", self.api_rule_timeline, ["GET"], "规则版本时间线与规则号搜索"),
+            (f"/{PLUGIN_NAME}/rule_backfill", self.api_rule_backfill, ["POST"], "回溯往期 Team Update PDF"),
+            (f"/{PLUGIN_NAME}/rule_analyze_tu", self.api_rule_analyze_tu, ["POST"], "按需 AI 分析单期归档 TU"),
         ]
         for route, handler, methods, desc in routes:
             try:
                 context.register_web_api(route, handler, methods, desc)
-            except Exception as exc:  # noqa: BLE001 - older core without Web API support
+            except Exception as exc:  # noqa: BLE001
                 logger.warning("[%s] 注册控制台接口 %s 失败：%s", PLUGIN_NAME, route, exc)
 
     async def api_state(self):
@@ -1100,8 +1700,10 @@ class UpdateWatcherPlugin(Star):
         subs = await self.store.list_subscriptions()
         history = await self.store.list_delivery_history(50)
         states = await self.store.list_delivery_states()
+        quiet_count = await self.store.count_quiet_queue()
         return json_response({
             "plugin": PLUGIN_NAME,
+            "version": "3.0.0",
             "configured": {
                 "enabled": bool(self.config.get("enabled", True)),
                 "poll_interval_minutes": _safe_int(self.config.get("poll_interval_minutes", 30), 30, minimum=5, maximum=1440),
@@ -1112,7 +1714,14 @@ class UpdateWatcherPlugin(Star):
                 "ftc_rules_enabled": self._rule_enabled(FTC_RULES_KEY),
                 "frc_rules_enabled": self._rule_enabled(FRC_RULES_KEY),
                 "max_items_per_poll_per_sub": _safe_int(self.config.get("max_items_per_poll_per_sub", 5), 5, minimum=1, maximum=20),
+                "quiet_hours_enabled": bool(self.config.get("quiet_hours_enabled", False)),
+                "quiet_hours_start": str(self.config.get("quiet_hours_start", "23:00") or "23:00"),
+                "quiet_hours_end": str(self.config.get("quiet_hours_end", "07:30") or "07:30"),
+                "quiet_hours_bypass_rules": bool(self.config.get("quiet_hours_bypass_rules", True)),
+                "in_quiet_hours": self._is_quiet_hours(),
+                "quiet_queue_count": quiet_count,
             },
+            "presets": CONSOLE_PRESETS,
             "rule_sources": self._rule_status(),
             "subscriptions": [self._public_subscription(s) for s in subs],
             "delivery_states": [
@@ -1133,30 +1742,40 @@ class UpdateWatcherPlugin(Star):
         if not isinstance(payload, dict):
             return error_response("请求体必须是 JSON 对象", status_code=400)
         source_type = str(payload.get("source_type") or "").strip().lower()
-        if source_type not in ("ftc_gm", "ftc_rules", "frc_rules", "rss", "webpage"):
-            return error_response("source_type 必须是 ftc_rules / frc_rules / rss / webpage（ftc_gm 兼容旧数据）", status_code=400)
+        if source_type not in SUPPORTED_SOURCE_TYPES:
+            return error_response(
+                f"source_type 必须是 {' / '.join(SUPPORTED_SOURCE_TYPES)}", status_code=400
+            )
         url = str(payload.get("url") or "").strip()
-        if source_type == "ftc_gm" and not url:
-            url = FTC_GAME_URL
         if source_type == FTC_RULES_KEY:
             url = FTC_MANUAL_PAGE_URL
             if not str(payload.get("name") or "").strip():
                 payload = {**payload, "name": RULE_SOURCE_SPECS[FTC_RULES_KEY].label}
-        if source_type == FRC_RULES_KEY:
+        elif source_type == FRC_RULES_KEY:
             url = FRC_MANUAL_PAGE_URL
             if not str(payload.get("name") or "").strip():
                 payload = {**payload, "name": RULE_SOURCE_SPECS[FRC_RULES_KEY].label}
-        if source_type != "ftc_gm" and not url.startswith(("http://", "https://")):
+        elif source_type == "github_releases":
+            try:
+                url = normalize_github_releases_url(url)
+            except ValueError as exc:
+                return error_response(str(exc), status_code=400)
+        elif not url.startswith(("http://", "https://")):
             return error_response("请提供以 http:// 或 https:// 开头的有效 URL", status_code=400)
+
         try:
             selector = validate_css_selector(str(payload.get("css_selector") or ""))
+            interval = normalize_poll_interval(payload.get("poll_interval_minutes"))
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
         if source_type != "webpage":
             selector = ""
+        include_kw = normalize_keywords(payload.get("include_keywords"))
+        exclude_kw = normalize_keywords(payload.get("exclude_keywords"))
         name = str(payload.get("name") or "").strip()
         summary_enabled = bool(payload.get("summary_enabled", True))
         enabled = bool(payload.get("enabled", True))
+
         sub_id = payload.get("id")
         if sub_id not in (None, ""):
             if isinstance(sub_id, bool):
@@ -1167,20 +1786,37 @@ class UpdateWatcherPlugin(Star):
                 return error_response("订阅 id 无效", status_code=400)
             try:
                 sub = await self.store.update_subscription_by_id(
-                    parsed_id, source_type=source_type, url=url, name=name,
-                    css_selector=selector, summary_enabled=summary_enabled, enabled=enabled,
+                    parsed_id,
+                    source_type=source_type,
+                    url=url,
+                    name=name,
+                    css_selector=selector,
+                    summary_enabled=summary_enabled,
+                    enabled=enabled,
+                    include_keywords=include_kw,
+                    exclude_keywords=exclude_kw,
+                    poll_interval_minutes=interval if "poll_interval_minutes" in payload else None,
                 )
-            except Exception as exc:  # noqa: BLE001 - e.g. UNIQUE(umo, source_key)
+            except Exception as exc:  # noqa: BLE001
                 return error_response(f"保存订阅失败（可能已存在同一来源）：{exc}", status_code=409)
             if sub is None:
                 return error_response("订阅不存在", status_code=404)
             return json_response({"ok": True, "subscription": self._public_subscription(sub)})
+
         umo = str(payload.get("umo") or "").strip()
         if umo.count(":") < 2:
             return error_response("UMO 格式应类似 aiocqhttp:GroupMessage:123456", status_code=400)
         sub, created = await self.store.upsert_subscription(
-            umo=umo, source_type=source_type, url=url, name=name, css_selector=selector,
-            summary_enabled=summary_enabled, enabled=enabled,
+            umo=umo,
+            source_type=source_type,
+            url=url,
+            name=name,
+            css_selector=selector,
+            summary_enabled=summary_enabled,
+            enabled=enabled,
+            include_keywords=include_kw,
+            exclude_keywords=exclude_kw,
+            poll_interval_minutes=interval,
         )
         return json_response({"ok": True, "created": created, "subscription": self._public_subscription(sub)})
 
@@ -1229,6 +1865,48 @@ class UpdateWatcherPlugin(Star):
             return error_response("订阅 id 无效", status_code=400)
         if sub is None:
             return error_response("订阅不存在", status_code=404)
+
+        if sub.source_type in RULE_SOURCE_KEYS:
+            spec = RULE_SOURCE_SPECS[sub.source_type]
+            current = self._rule_store.get_current(spec.key)
+            diffs = self._rule_store.list_diffs(spec.key)
+            if diffs:
+                d = diffs[0]
+                summary_text = deterministic_rule_summary(d, spec.label, d["old_version"], d["new_version"])
+                old_v, new_v, counts = d["old_version"], d["new_version"], d["counts"]
+            elif current is not None:
+                old_v, new_v, counts = "基线", current[0].version, {"added": 0, "modified": 0, "removed": 0}
+                summary_text = f"当前本地基线为 {current[0].version}（{current[0].effective_format().upper()}），尚无新旧版本差异。"
+            else:
+                return json_response({"ok": True, "empty": True, "card": None, "text": "", "message": "该规则源尚未建立本地基线。"})
+            meta = current[0] if current else None
+            card = build_rule_update_card(
+                source_label=spec.label,
+                old_version=old_v,
+                new_version=new_v,
+                summary_text=summary_text,
+                counts=counts,
+                manual_url=meta.manual_url if meta else spec.page_url,
+                tu_pdf_url=meta.tu_pdf_url if meta else "",
+                source_format=meta.effective_format() if meta else "",
+                template="green" if spec.key == FTC_RULES_KEY else "orange",
+                used_ai=False,
+            )
+            text = build_rule_update_text(
+                source_label=spec.label,
+                old_version=old_v,
+                new_version=new_v,
+                summary_text=summary_text,
+                counts=counts,
+                manual_url=meta.manual_url if meta else spec.page_url,
+                tu_pdf_url=meta.tu_pdf_url if meta else "",
+                source_format=meta.effective_format() if meta else "",
+                used_ai=False,
+            )
+            return json_response({"ok": True, "empty": False, "card": card, "text": text})
+
+        if sub.source_type not in SUPPORTED_SOURCE_TYPES:
+            return error_response(f"订阅类型 {sub.source_type} 已移除，不支持预览。", status_code=400)
         try:
             result = await self._fetch_for_source(sub, use_conditional=False)
         except Exception as exc:  # noqa: BLE001
@@ -1266,6 +1944,8 @@ class UpdateWatcherPlugin(Star):
             if sub is None:
                 return error_response("订阅不存在", status_code=404)
             umo, skey = sub.umo, sub.source_key
+        elif payload.get("source_key"):
+            skey = str(payload["source_key"]).strip()
         elif payload.get("umo"):
             umo = str(payload["umo"]).strip()
         stats = await self.poll_once(umo=umo, source_key=skey, force_fetch=True)
@@ -1278,9 +1958,6 @@ class UpdateWatcherPlugin(Star):
         if not isinstance(payload, dict):
             payload = {}
         if payload.get("id") not in (None, ""):
-            if not self._initialized:
-                await self.store.initialize()
-                self._initialized = True
             try:
                 sub = await self.store.get_subscription(int(payload["id"]))
             except (TypeError, ValueError):
@@ -1305,46 +1982,108 @@ class UpdateWatcherPlugin(Star):
         ]})
 
     async def api_rule_diff(self):
-        key = str(request.query.get("source_key", FTC_RULES_KEY) or FTC_RULES_KEY).strip()
+        query_map = getattr(request, "query", None) or {}
+        key = str(query_map.get("source_key", FTC_RULES_KEY) or FTC_RULES_KEY).strip()
+        filename = str(query_map.get("filename", "") or "").strip()
         if key not in RULE_SOURCE_KEYS:
             return error_response("source_key 必须是 ftc_rules 或 frc_rules", status_code=400)
-        latest = self._rule_store.get_latest_diff_markdown(key)
+        latest = self._rule_store.get_latest_diff_markdown(key, filename=filename)
         if latest is None:
             return json_response({"ok": True, "found": False, "markdown": "", "filename": ""})
         return json_response({"ok": True, "found": True, **latest})
+
+    async def api_rule_timeline(self):
+        query_map = getattr(request, "query", None) or {}
+        key = str(query_map.get("source_key", FTC_RULES_KEY) or FTC_RULES_KEY).strip()
+        q = str(query_map.get("query", "") or "").strip()
+        if key not in RULE_SOURCE_KEYS:
+            return error_response("source_key 必须是 ftc_rules 或 frc_rules", status_code=400)
+        timeline = self._rule_store.get_timeline(key)
+        history_versions = self._rule_store.list_history_versions(key)
+        hits = self._rule_store.search_rule_history(key, q) if q else []
+        return json_response({
+            "ok": True,
+            "source_key": key,
+            "timeline": timeline,
+            "history_versions": history_versions,
+            "query": q,
+            "hits": hits,
+        })
+
+    async def api_rule_backfill(self):
+        payload = await request.json(default={})
+        if not isinstance(payload, dict):
+            payload = {}
+        raw_key = str(payload.get("source_key") or "").strip().lower()
+        key = raw_key if raw_key in RULE_SOURCE_KEYS else (_normalize_rule_source_arg(raw_key) or None)
+        with_ai = bool(payload.get("with_ai", False))
+        res = await self.backfill_rule_history(source_key=key, with_ai=with_ai)
+        return json_response(res)
+
+    async def api_rule_analyze_tu(self):
+        payload = await request.json(default={})
+        if not isinstance(payload, dict):
+            return error_response("请求体必须是 JSON 对象", status_code=400)
+        key = str(payload.get("source_key") or "").strip()
+        version = str(payload.get("version") or "").strip()
+        if key not in RULE_SOURCE_KEYS or not version:
+            return error_response("请提供有效的 source_key（ftc_rules/frc_rules）与 version（如 TU15）", status_code=400)
+        try:
+            record = await self.analyze_tu_archive(key, version)
+        except KeyError as exc:
+            return error_response(str(exc), status_code=404)
+        return json_response({"ok": True, "archive": record})
 
     # ---- Chat Commands ----
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("watch_add", alias={"sub_update"})
     async def cmd_watch_add(self, event: AstrMessageEvent):
-        """添加更新监控订阅：/watch_add <ftc_rules|frc_rules|rss|webpage|ftc_gm> [url] [名称] [--selector=CSS]"""
-        stype, url, name, selector = _parse_add_args(event.get_message_str())
-        if stype not in ("ftc_gm", "ftc_rules", "frc_rules", "rss", "webpage"):
+        """添加更新监控订阅：/watch_add <ftc_rules|frc_rules|rss|webpage|github_releases|json_feed> [url] [名称]"""
+        parsed = _parse_add_args(event.get_message_str())
+        stype = parsed["source_type"]
+        url = parsed["url"]
+        name = parsed["name"]
+        selector = parsed["selector"]
+
+        if stype not in SUPPORTED_SOURCE_TYPES:
             yield event.plain_result(
-                "用法：/watch_add <ftc_rules|frc_rules|rss|webpage|ftc_gm> [url] [名称] [--selector=CSS]\n"
+                "用法：/watch_add <ftc_rules|frc_rules|rss|webpage|github_releases|json_feed> [url] [名称] "
+                "[--selector=CSS] [--include=词1,词2] [--exclude=词3] [--interval=60]\n"
                 "示例：\n"
                 "  /watch_add ftc_rules\n"
                 "  /watch_add frc_rules\n"
-                "  /watch_add ftc_gm\n"
-                "  /watch_add rss https://example.com/feed.xml 示例RSS\n"
-                "  /watch_add webpage https://example.com/news 公告页 --selector=.news-list"
+                "  /watch_add rss https://ftc-community.firstinspires.org/latest.rss FTC论坛 --include=rules,TU\n"
+                "  /watch_add github_releases FIRST-Tech-Challenge/FtcRobotController FTC_SDK\n"
+                "  /watch_add json_feed https://example.com/feed.json 示例Feed"
             )
             return
+
         if stype == FTC_RULES_KEY:
             url = FTC_MANUAL_PAGE_URL
             name = name or RULE_SOURCE_SPECS[FTC_RULES_KEY].label
         elif stype == FRC_RULES_KEY:
             url = FRC_MANUAL_PAGE_URL
             name = name or RULE_SOURCE_SPECS[FRC_RULES_KEY].label
-        if stype != "ftc_gm" and not url.startswith(("http://", "https://")):
+        elif stype == "github_releases":
+            try:
+                url = normalize_github_releases_url(url)
+            except ValueError as exc:
+                yield event.plain_result(str(exc))
+                return
+        elif not url.startswith(("http://", "https://")):
             yield event.plain_result("请提供以 http:// 或 https:// 开头的有效 URL。")
             return
+
         try:
             selector = validate_css_selector(selector)
+            interval = normalize_poll_interval(parsed["interval"])
         except ValueError as exc:
-            yield event.plain_result(f"CSS 选择器无效：{exc}")
+            yield event.plain_result(f"参数无效：{exc}")
             return
+
+        include_kw = normalize_keywords(parsed["include"])
+        exclude_kw = normalize_keywords(parsed["exclude"])
 
         if not self._initialized:
             await self.initialize()
@@ -1358,6 +2097,9 @@ class UpdateWatcherPlugin(Star):
             css_selector=selector if stype == "webpage" else "",
             summary_enabled=True,
             enabled=True,
+            include_keywords=include_kw,
+            exclude_keywords=exclude_kw,
+            poll_interval_minutes=interval,
         )
         action = "已添加" if created else "已更新"
         note = "（首次轮询将静默记录基线，不会刷屏推送历史条目。）" if (created and self.config.get("seed_on_first_run", True)) else ""
@@ -1399,7 +2141,7 @@ class UpdateWatcherPlugin(Star):
             if breaker.tripped
             else (
                 f"投递状态：退避中（失败 {breaker.consecutive_failures} 次）"
-                if breaker.backoff_until > time.time()
+                if breaker.backoff_until > self._now()
                 else "投递状态：正常"
             )
         )
@@ -1408,12 +2150,95 @@ class UpdateWatcherPlugin(Star):
             flag = "启用" if s.enabled else "停用"
             sum_flag = "开" if s.summary_enabled else "关"
             base_flag = "已建基线" if s.baseline_seeded else "待建基线"
+            extra: list[str] = []
+            if s.poll_interval_minutes:
+                extra.append(f"间隔 {s.poll_interval_minutes}m")
+            if s.include_keywords:
+                extra.append(f"白名单:{','.join(s.include_keywords[:3])}")
+            if s.exclude_keywords:
+                extra.append(f"黑名单:{','.join(s.exclude_keywords[:3])}")
+            extra_str = f" | {' / '.join(extra)}" if extra else ""
             lines.append(
                 f"#{s.id} [{s.source_type}] {s.name}\n"
-                f"   状态：{flag} | 摘要：{sum_flag} | {base_flag} | 上次检查：{_format_ts(s.last_checked_at)}"
+                f"   状态：{flag} | 摘要：{sum_flag} | {base_flag}{extra_str} | 上次检查：{_format_ts(s.last_checked_at)}"
             )
             if s.last_error:
                 lines.append(f"   最近错误：{s.last_error[:120]}")
+        yield event.plain_result("\n".join(lines))
+
+    @filter.command("watch_history")
+    async def cmd_watch_history(self, event: AstrMessageEvent):
+        """只读查询 FTC/FRC 规则演变时间线或指定规则编号历次变动：/watch_history [ftc|frc] [规则编号如 G101]"""
+        arg = _strip_cmd_prefix(event.get_message_str(), ("watch_history",))
+        parts = arg.split(maxsplit=1) if arg else []
+        source_key = _normalize_rule_source_arg(parts[0]) if parts else ""
+        query = parts[1].strip() if (source_key and len(parts) > 1) else ("" if source_key else arg.strip())
+        keys = [source_key] if source_key else list(RULE_SOURCE_KEYS)
+
+        lines: list[str] = []
+        for key in keys:
+            spec = RULE_SOURCE_SPECS[key]
+            if query:
+                hits = self._rule_store.search_rule_history(key, query)
+                if not hits:
+                    continue
+                lines.append(f"【{spec.label} · 检索 `{query}`（命中 {len(hits)} 条）】")
+                for h in hits[:8]:
+                    if h["kind"] == "diff":
+                        lines.append(f"- {h['version']} [{h['change']}] {h['title']}")
+                        if h.get("new"):
+                            lines.append(f"  新：{h['new'][:180]}")
+                    else:
+                        lines.append(f"- {h['version']}（归档 TU）{h.get('excerpt', '')[:180]}")
+                        if h.get("pdf_url"):
+                            lines.append(f"  PDF：{h['pdf_url']}")
+            else:
+                timeline = self._rule_store.get_timeline(key)
+                current = self._rule_store.get_current(key)
+                cur_str = f"{current[0].version} ({current[0].effective_format().upper()})" if current else "尚无基线"
+                lines.append(f"【{spec.label} 演变时间线 · 当前：{cur_str}】")
+                if not timeline:
+                    lines.append("- 暂无版本对比或历史 TU 归档（管理员可执行 /watch_backfill 补齐往期 TU）。")
+                for item in timeline[:10]:
+                    if item["kind"] == "diff":
+                        c = item.get("counts") or {}
+                        lines.append(
+                            f"- {item['from_version']} → {item['version']}："
+                            f"+{c.get('added', 0)} / ~{c.get('modified', 0)} / -{c.get('removed', 0)}"
+                        )
+                    else:
+                        rules = ", ".join((item.get("rule_ids") or [])[:6])
+                        tag = "含 AI 摘要" if item.get("has_ai_summary") else "已归档"
+                        lines.append(f"- {item['version']} [{tag}] {('规则: ' + rules) if rules else item.get('excerpt', '')[:80]}")
+
+        if not lines:
+            yield event.plain_result(f"未在本地规则历史中查到与 `{query}` 相关的变动记录。")
+            return
+        yield event.plain_result("\n".join(lines))
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("watch_backfill")
+    async def cmd_watch_backfill(self, event: AstrMessageEvent):
+        """（管理员）手动拉取并归档往期全部官方 Team Update PDF：/watch_backfill [ftc|frc|all] [--ai]"""
+        arg = _strip_cmd_prefix(event.get_message_str(), ("watch_backfill",))
+        tokens = arg.split()
+        with_ai = any(t.lower() in ("--ai", "ai") for t in tokens)
+        non_flags = [t for t in tokens if t.lower() not in ("--ai", "ai")]
+        raw_target = non_flags[0].lower() if non_flags else "all"
+        source_key = None if raw_target in ("", "all") else _normalize_rule_source_arg(raw_target)
+        if raw_target not in ("", "all") and not source_key:
+            yield event.plain_result("用法：/watch_backfill [ftc|frc|all] [--ai]")
+            return
+        res = await self.backfill_rule_history(source_key=source_key, with_ai=with_ai, umo=event.unified_msg_origin)
+        lines = [
+            f"历史 TU 回溯完成（静默归档，不刷群）：新增归档 {res['archived']} 期 | "
+            f"跳过已有 {res['skipped']} 期 | AI 分析 {res['analyzed']} 期 | 失败 {res['failed']} 期"
+        ]
+        for key, detail in (res.get("sources") or {}).items():
+            comb = "（含 Combined 兜底）" if detail.get("used_combined") else ""
+            lines.append(f"- {key}: 新增 {detail['archived']} / 跳过 {detail['skipped']} / 失败 {detail['failed']}{comb}")
+        if res.get("errors"):
+            lines.append("错误：" + "; ".join(res["errors"][:3]))
         yield event.plain_result("\n".join(lines))
 
     @filter.permission_type(filter.PermissionType.ADMIN)
@@ -1434,6 +2259,7 @@ class UpdateWatcherPlugin(Star):
             f"检查完成：订阅 {stats['checked_subs']} 项 | "
             f"基线写入 {stats['seeded_items']} 条 | "
             f"新推送 {stats['sent_items']} 条 | "
+            f"规则检查 {stats['rule_sources_checked']} 项 | "
             f"失败 {stats['failed_sends']} 条"
         ]
         if stats["errors"]:
@@ -1474,65 +2300,49 @@ class UpdateWatcherPlugin(Star):
             count = await self.store.reset_delivery_state(event.unified_msg_origin)
             yield event.plain_result(f"已重置当前会话的投递熔断状态（清理 {count} 条记录）。")
 
-    # ---- LLM Tool ----
+    # ---- LLM Tools ----
 
     @filter.llm_tool(name="check_update_feeds")
     async def check_update_feeds(
         self,
         event: AstrMessageEvent,
-        source: str = "ftc_gm",
+        source: str = "all",
         limit: int = 5,
     ) -> str:
-        """查询 FTC 官方规则手册/Team Updates 或当前会话已订阅更新源的最新条目。
+        """查询当前会话已订阅更新源（RSS/JSON Feed/GitHub Releases/网页）的最新条目，或 FTC/FRC 规则当前版本状态。
 
         Args:
-            source(string): 要查询的来源，例如 "ftc_gm" 或 "all"（查询当前会话全部已订阅源），或具体 source_key。
-            limit(number): 每个来源最多返回的最新条目数，默认 5。
+            source(string): "all"（全部已订阅源）、"ftc_rules"、"frc_rules" 或具体订阅名称/source_key。
+            limit(number): 每个来源最多返回的条目数，默认 5。
         """
         if not self._initialized:
             await self.initialize()
         max_items = _safe_int(limit, 5, minimum=1, maximum=10)
-        req = (source or "ftc_gm").strip()
+        req = (source or "all").strip()
         umo = event.unified_msg_origin
 
-        targets: list[Subscription] = []
-        if req.lower() == "ftc_gm":
-            sub_list = [s for s in await self.store.list_subscriptions(umo=umo) if s.source_key == "ftc_gm"]
-            if sub_list:
-                targets = sub_list
-            else:
-                targets = [
-                    Subscription(
-                        id=0,
-                        umo=umo,
-                        source_key="ftc_gm",
-                        source_type="ftc_gm",
-                        url=FTC_GAME_URL,
-                        name="FTC Competition Manual & Team Updates",
-                        css_selector="",
-                        summary_enabled=False,
-                        enabled=True,
-                        baseline_seeded=True,
-                        last_checked_at=None,
-                        last_error="",
-                        created_at=0.0,
-                        updated_at=0.0,
-                    )
-                ]
-        elif req.lower() == "all":
+        rule_key = _normalize_rule_source_arg(req)
+        if rule_key:
+            st = next((r for r in self._rule_status() if r["key"] == rule_key), None)
+            return json.dumps({"ok": True, "rule_source": st}, ensure_ascii=False, indent=2)
+
+        if req.lower() == "all":
             targets = await self.store.list_subscriptions(umo=umo, enabled_only=True)
         else:
             targets = [
-                s
-                for s in await self.store.list_subscriptions(umo=umo)
+                s for s in await self.store.list_subscriptions(umo=umo)
                 if s.source_key == req or req.lower() in s.name.lower()
             ]
-
+        targets = [s for s in targets if s.source_type in SUPPORTED_SOURCE_TYPES]
         if not targets:
             return json.dumps({"ok": False, "error": f"未找到匹配的订阅源: {req}"}, ensure_ascii=False)
 
         output: list[dict[str, Any]] = []
         for sub in targets:
+            if sub.source_type in RULE_SOURCE_KEYS:
+                st = next((r for r in self._rule_status() if r["key"] == sub.source_type), None)
+                output.append({"source_key": sub.source_key, "name": sub.name, "rule_status": st})
+                continue
             try:
                 res = await self._fetch_for_source(sub, use_conditional=False)
                 items_data = [
@@ -1545,20 +2355,39 @@ class UpdateWatcherPlugin(Star):
                     }
                     for it in res.items[:max_items]
                 ]
-                output.append(
-                    {
-                        "source_key": sub.source_key,
-                        "name": sub.name,
-                        "total_found": len(res.items),
-                        "latest_items": items_data,
-                    }
-                )
+                output.append({
+                    "source_key": sub.source_key,
+                    "name": sub.name,
+                    "total_found": len(res.items),
+                    "latest_items": items_data,
+                })
             except Exception as exc:
-                output.append(
-                    {
-                        "source_key": sub.source_key,
-                        "name": sub.name,
-                        "error": f"{type(exc).__name__}: {exc}",
-                    }
-                )
+                output.append({
+                    "source_key": sub.source_key,
+                    "name": sub.name,
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
         return json.dumps({"ok": True, "sources": output}, ensure_ascii=False, indent=2)
+
+    @filter.llm_tool(name="query_rule_history")
+    async def query_rule_history(
+        self,
+        event: AstrMessageEvent,
+        source: str = "ftc",
+        query: str = "",
+    ) -> str:
+        """查询本地保存的 FTC/FRC 规则版本演变时间线、某期 TU 内容或某条规则编号（如 G101/R101）的历次修改。
+
+        Args:
+            source(string): "ftc" 或 "frc"。
+            query(string): 可选规则编号（如 "G101"）或期次（如 "TU15"）；留空返回版本时间线。
+        """
+        key = _normalize_rule_source_arg(source)
+        if not key:
+            return json.dumps({"ok": False, "error": "source 必须是 ftc 或 frc"}, ensure_ascii=False)
+        q = (query or "").strip()
+        if q:
+            hits = self._rule_store.search_rule_history(key, q)
+            return json.dumps({"ok": True, "source_key": key, "query": q, "hits": hits[:15]}, ensure_ascii=False, indent=2)
+        timeline = self._rule_store.get_timeline(key)
+        return json.dumps({"ok": True, "source_key": key, "timeline": timeline[:15]}, ensure_ascii=False, indent=2)

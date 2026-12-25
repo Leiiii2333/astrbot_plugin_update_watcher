@@ -1,89 +1,44 @@
-# FTC/FRC 规则更新与 RSS 推送（astrbot_plugin_update_watcher）
+# FTC/FRC 规则更新与多源 RSS 推送（astrbot_plugin_update_watcher v3.0.0）
 
-面向 AstrBot v4.30+ 的跨平台（Linux / Windows）更新推送插件。主功能是自动跟踪 **FTC Competition Manual** 与 **FRC Game Manual** 的版本变化，下载新版并与本地保存的上一版做条款级对比；只有存在可对比的规则差异时，才交给 AI 生成中文摘要并推送给手动选择的目标。RSS/Atom 与网页监控作为附属订阅功能保留。
+面向 AstrBot v4.30+ 的跨平台（Linux / Windows）规则演变追踪与多源自动推送插件。
 
-## 规则版本更新（主功能）
+## 核心能力
 
-### 设置开关
+### 1. FTC / FRC HTML 优先规则版本对比
+- **FTC (`ftc_rules`)**：直接抓取官方 HTML 版手册（`ftc-resources.firstinspires.org/ftc/game/cm-html`），按 `<meta charset>`（实测 `windows-1252`）准确解码，零新增依赖用 `beautifulsoup4` 转为结构化 Markdown（保留 `#`–`####` 标题与 Markdown 表格，清理 Word 冗余样式与目录）。版本号按 `正文 Version: → 重定向文件名 TUxx → 索引页提示 → 哈希` 优先级提取。
+- **FRC (`frc_rules`)**：优先探测同级 `HTML/<年份>GameManual.htm` 并对比 `Last-Modified`；若 HTML 不存在、解析异常或时间早于官方 PDF，自动回退 PDF（实测 HTML 为 `macintosh` 编码，同样按 `<meta charset>` 解码）。
+- **跨格式静默基线**：元数据持久化 `source_format`（`html` / `pdf`）；首次建基线或格式切换（例如旧 PDF 基线切到 HTML，或 FRC 自动回退）一律静默重建，绝不跨格式硬比产生假差异。
+- **队员友好飞书 Card 2.0**：输出「一句话重点 + 按影响分类（赛场/结构/裁判/赛事等）中文要点（保留规则编号）+ 最多 3 条关键英文原文对照」，底部双按钮直达「新版手册」与「当期官方 Team Update PDF」；非飞书或失败自动回退纯文本与本地确定性分类摘要。
 
-在 AstrBot 插件设置中独立开关：
+### 2. TU 演变时间线、规则编号检索与往期 TU 回溯
+- `current` / `previous` 仅保留最近 2 份完整原始文件省空间；长期保留所有版本的轻量 Markdown（`history/<version>.md`）、结构化差异报告（`diffs/`）与往期 TU 归档（`tu_archive/<TUxx>.json/.md`）。
+- **往期 TU 一键回溯**：赛季中途接入时，管理员可通过控制台「回溯往期 TU」按钮或 `/watch_backfill [ftc|frc|all] [--ai]` 幂等抓回此前全部官方 Team Update PDF（FTC 读索引页 `tu-00..tu-XX`；FRC 按命名探测 `01..XX`，缺失时自动用 `Combined` PDF 切分兜底）。默认静默归档不刷群、不批量消耗 AI 额度，可在时间线单期点击「AI 分析」或显式加 `--ai` 缓存中文摘要。
+- **群内与 AI 查询**：只读指令 `/watch_history [ftc|frc] [规则编号如 G101]` + 精简 LLM 工具 `query_rule_history` + 控制台时间线与规则搜索。
 
-- `ftc_rules_enabled`：启用 FTC Competition Manual（官方入口 `ftc-resources.firstinspires.org/ftc/game`，自动发现最新 PDF）。
-- `frc_rules_enabled`：启用 FRC Game Manual（官方赛季材料页自动发现最新 PDF）。
-- `summary_model_mode`：`auto`（默认）跟随当前对话 / AstrBot 核心默认模型；`fixed` 使用 `summary_provider_id`。
-- `summary_provider_id`：固定模型或自动解析失败时的回退 Provider ID。
+### 3. 多源订阅、降噪与调度控制
+- 支持源类型：`ftc_rules`、`frc_rules`、`rss`（RSS/Atom）、`github_releases`（公开 API + `If-None-Match` ETag + `.atom` 自动回退）、`json_feed`（JSON Feed 1.0/1.1）、`webpage`（CSS 选择器）。（旧版 `ftc_gm` 代码路径已在 v3.0.0 移除；若数据库残留旧 `ftc_gm` 行将安全跳过并记录告警。）
+- 控制台内置快捷预设（含实测可用的 FTC 官方论坛 `https://ftc-community.firstinspires.org/latest.rss`、FtcRobotController / WPILib GitHub Releases 等）。
+- 支持每订阅**关键词白名单 / 黑名单**、**独立轮询间隔**（5–1440 分钟，留空继承全局）与可选**全局免打扰时段**（东八区，支持跨午夜，静默期暂存、结束后 Digest 汇总补发，FTC/FRC 规则更新可设是否跳过静默）。
 
-### 版本与对比行为
+## 常用命令
 
-- 本地目录：`data/plugin_data/astrbot_plugin_update_watcher/rule_versions/<ftc_rules|frc_rules>/`，保存 `current`（当前版）与 `previous`（上一版）的原始文件、归一化文本与元数据；`diffs/` 保存结构化 JSON 与 Markdown 差异报告。
-- **第一次启动**拉下 V3：完全静默，只保存本地基线，不发送任何消息、不生成对比通知。
-- 下次更新为 V4：读取本地 V3，下载 V4 并对比；如果旧版文件缺失/无法对比，只静默更新基线，同样**不发送任何无对比消息**。
-- V3→V4 有可对比差异且已手动选择推送目标：AI 生成中文摘要 → 推送规则更新通知；无文本差异时静默推进版本。
-- 目标列表默认为空，插件不会自动订阅任何群/私聊，也不会自动发送；请在控制台「订阅管理」手动添加目标（类型选 `FTC 规则版本更新` / `FRC 规则版本更新`）。
-- 投递失败/目标进熔断时保留 `pending` 新版本与旧 `current`，下一轮继续重试；所有目标投递成功后才切换 `current/previous`。
-- 下载与解析使用官方页面自动发现的 PDF URL，带 SSRF 校验、响应大小上限（手册 12 MB）与超时；Gzip/Brotli 响应只解压一次。
+- `/watch_add <ftc_rules|frc_rules|rss|webpage|github_releases|json_feed> [url] [名称] [--selector=CSS] [--include=词1,词2] [--exclude=词3] [--interval=60]`（管理员）
+- `/watch_del <编号|名称|source_key>`（管理员）
+- `/watch_list`：查看当前会话订阅、过滤条件、独立间隔与熔断状态。
+- `/watch_history [ftc|frc] [规则编号|TU期次]`：所有群成员可查规则演变时间线或某条规则历次变动。
+- `/watch_backfill [ftc|frc|all] [--ai]`（管理员）：手动拉取并归档往期全部官方 Team Update PDF。
+- `/watch_check [source_key]`（管理员）：立即强制检查当前会话订阅。
+- `/watch_summary <on|off>`（管理员）：开关当前会话 LLM 中文摘要。
+- `/watch_reset [all]`（管理员）：重置投递熔断/退避。
+- LLM 工具：`check_update_feeds`、`query_rule_history`。
 
-### 差异方案
+## 控制台与构建
 
-- 归一化：NFKC、去 `Version:` 头、页脚 `N of M`、目录点线行，合并 PDF 连字符断行与多余空白，避免版式/页码变化造成假差异。
-- 条款级切分：按章节编号（如 `10.5`、`10.5.4`）与规则编号（如 `R101`、`G101`、`T201`）分组，对比后输出 `added / removed / modified` 逐条旧→新内容；无法识别条款时退化为段落级 diff。
-- 参考近年 GM 的格式特征：FTC/FRC 手册首页都有 `Version: TUxx` 标识；PDF 含目录点线、页眉页脚、换行重排，Team Update 仅展示变更内容。diff 以正文条款为准，不把页面样式变化当规则变化。
-- 差异报告同时落盘在 `rule_versions/<source>/diffs/<旧版本>_to_<新版本>.json/.md`，可在控制台点「最近差异」查看；LLM 只接收截断后的差异摘要，不灌整本手册。
-
-### 模型选择
-
-- `summary_model_mode=auto`：手动触发/工具/目标会话优先通过 AstrBot 核心解析该 UMO 当前使用的 chat provider（`context.get_current_chat_provider_id(umo)` → `get_using_provider_async(umo)`），后台轮询沿用它；失败回退 `summary_provider_id`。
-- `fixed`：直接使用 `summary_provider_id`。
-- AI 返回空或调用失败时记录 WARN，并使用本地确定性差异摘要继续投递，不丢通知。
-
-### 推送内容
-
-- 飞书：Card JSON 2.0（FTC 绿色 / FRC 橙色抬头、`旧 → 新` 副标题、新增/修改/删除计数标签、AI 中文摘要、新版规则原文按钮）。
-- 非飞书或卡片发送失败：纯文本回退；沿用 Digest 卡片、投递熔断/退避、SQLite 去重与历史记录。
-
-## 附属功能：RSS / Atom 与网页变更
-
-- RSS/Atom（`source_type=rss`）：基于 `httpx` + `feedparser`，已实现追踪参数清洗（`utm_*`/`spm`/`fbclid` 等）、按发布时间倒序、UTC+8 格式化、链接去重、英文源「中文要点 + 关键条款对照」摘要模板。
-- 网页变更（`source_type=webpage`）：BeautifulSoup + CSS 选择器（保存前校验）、ETag/Last-Modified 条件请求、内容哈希去重、流式 8 MB 上限。
-- 旧版 `ftc_gm`（FTC 规则手册 + Team Updates 汇总）与网页监控作为兼容能力保留；新部署建议直接使用 `ftc_rules` / `frc_rules` + RSS。
-
-## 常用命令（管理员）
-
-- `/watch_add <ftc_rules|frc_rules|rss|webpage|ftc_gm> [url] [名称] [--selector=CSS]`（别名 `/sub_update`）
-- `/watch_del <编号|名称|source_key>`（别名 `/unsub_update`）
-- `/watch_list`：查看当前会话订阅、摘要开关与熔断状态。
-- `/watch_check [source_key]`：立即检查/推送当前会话订阅（规则源会按源状态机处理）。
-- `/watch_summary <on|off>`：开关当前会话普通订阅的 LLM 摘要（规则版本更新默认始终按 `enable_llm_summary` + 模型策略处理）。
-- `/watch_reset [all]`：重置投递熔断/退避。
-- LLM 工具 `check_update_feeds`：按需查询 FTC/Team Updates 或当前会话已订阅源。
-
-## 可视化管理台（Vuetify 3 原生插件页面）
-
-- `metadata.yaml` 的 `views` 挂载 `views/console/`，在 AstrBot Dashboard 插件入口打开「更新监控控制台」。
-- **规则更新**页签：查看 FTC/FRC 当前版、上一版、待投递版本、上次检查/错误，以及最近一次差异报告（Markdown）。
-- **订阅管理**：手动新增/编辑/删除 FTC/FRC 规则订阅、RSS、网页订阅；启停、摘要开关；预览卡片、立即检查、复位熔断。
-- **投递状态与历史**：熔断/退避卡片、全部复位、最近 50 条投递历史。
-- 控制台接口复用 Dashboard 登录鉴权，只返回脱敏 UMO；`web_src/` 使用 Vue 3 + Vuetify 3.7.11 + 本地 MDI 字体，已预构建至 `views/console/`（零 CDN、手机端零 Node）。重新构建：`cd web_src && pnpm install && pnpm build`。
-
-## 依赖
-
-```text
-httpx>=0.27
-aiosqlite>=0.20
-feedparser>=6.0
-beautifulsoup4>=4.12
-pypdf>=4.0
-```
+- `web_src/`（Vue 3 + Vuetify 3.7.11 + 本地 MDI 字体）离线预构建至 `views/console/`（零外部 CDN、手机端零 Node）。
+- 依赖零新增：`httpx>=0.27`、`aiosqlite>=0.20`、`feedparser>=6.0`、`beautifulsoup4>=4.12`、`pypdf>=4.0`（用于 FRC 回退与往期 TU PDF 回溯）。
 
 ## 测试
 
 ```powershell
-python tests\test_update_watcher.py
+python -m pytest -p no:cacheprovider --basetemp=%TEMP%\watcher_tmp tests\test_update_watcher.py
 ```
-
-覆盖：规则首次基线静默、无可对比版本静默、无目标静默、V3→V4 对比与 AI 当前模型/回退模型、投递失败保留旧基线并重试、空差异静默推进、FTC/FRC 开关、追踪参数/时区/选择器、流式响应与 gzip 回归等。
-
-## 版本记录
-
-- **v2.0.0**：FTC/FRC 规则版本更新与本地条款级对比；首次基线与无可对比版本静默；默认无推送目标；AI 跟随核心模型并可回退固定 provider；FTC/FRC 独立开关；修复流式响应重复解压；控制台新增规则状态/最近差异；RSS/网页保留为附属功能。
-- **v1.1.0**：源状态机修复、快照/顺延、飞书 Card 2.0 / Digest、Vuetify 控制台、RSS 清洗与英文摘要模板等。

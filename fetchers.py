@@ -1,11 +1,10 @@
-"""Async feed fetchers for FTC Competition Manual, RSS/Atom, and generic webpages."""
+"""Async feed fetchers for RSS/Atom, JSON Feed, GitHub Releases, and webpages."""
 
 from __future__ import annotations
 
 import asyncio
 import calendar
 import hashlib
-import io
 import ipaddress
 import json
 import logging
@@ -14,6 +13,7 @@ import socket
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -22,19 +22,12 @@ import feedparser
 import httpx
 from bs4 import BeautifulSoup
 
-try:
-    from pypdf import PdfReader  # type: ignore[import-untyped]
-except Exception:  # pragma: no cover - optional runtime dependency
-    PdfReader = None  # type: ignore[assignment]
-
-FTC_GAME_URL = "https://ftc-resources.firstinspires.org/ftc/game"
-DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; AstrBotUpdateWatcher/1.0)"
-MAX_FTC_PDF_BYTES = 8 * 1024 * 1024  # 8 MB cap for Team Update PDF excerpts
-DEFAULT_FTC_PDF_MAX_PAGES = 10
-MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # streaming cap for HTML/RSS responses
+DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; AstrBotUpdateWatcher/3.0)"
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # streaming cap for HTML/RSS/JSON responses
 MAX_REDIRECTS = 5
 logger = logging.getLogger(__name__)
 
+_UTC8 = timezone(timedelta(hours=8))
 _ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 _REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 _BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
@@ -133,16 +126,89 @@ def validate_css_selector(selector: str) -> str:
     return text
 
 
+_GITHUB_SLUG_PART_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def parse_github_repo(url_or_slug: str) -> tuple[str, str]:
+    """Parse ``owner/repo`` or a GitHub repo/releases URL into ``(owner, repo)``."""
+    raw = (url_or_slug or "").strip()
+    if not raw:
+        raise ValueError("请提供 GitHub 仓库地址或 owner/repo。")
+    if "://" in raw:
+        parts = urlsplit(raw)
+        host = _normalize_host(parts.hostname or "")
+        segments = [seg for seg in (parts.path or "").split("/") if seg]
+        if host in ("github.com", "www.github.com") and len(segments) >= 2:
+            owner, repo = segments[0], segments[1]
+        elif host == "api.github.com" and len(segments) >= 3 and segments[0].lower() == "repos":
+            owner, repo = segments[1], segments[2]
+        else:
+            raise ValueError("GitHub Releases 仅支持 github.com/<owner>/<repo> 或 owner/repo 格式。")
+    else:
+        segments = [seg for seg in raw.strip("/").split("/") if seg]
+        if len(segments) < 2:
+            raise ValueError("GitHub Releases 格式应为 owner/repo 或 https://github.com/owner/repo。")
+        owner, repo = segments[0], segments[1]
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if not owner or not repo or not _GITHUB_SLUG_PART_RE.match(owner) or not _GITHUB_SLUG_PART_RE.match(repo):
+        raise ValueError("GitHub owner/repo 名称格式无效。")
+    return owner, repo
+
+
+def normalize_github_releases_url(url_or_slug: str) -> str:
+    """Return canonical ``https://github.com/<owner>/<repo>/releases`` URL."""
+    owner, repo = parse_github_repo(url_or_slug)
+    return f"https://github.com/{owner}/{repo}/releases"
+
+
+def parse_http_datetime(raw: str) -> datetime | None:
+    """Parse an HTTP-date header (e.g. ``Last-Modified``) to an aware UTC datetime."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _format_published_utc8(parsed_time: Any) -> tuple[str, float | None]:
     """Return ``(UTC+8 formatted string, UTC timestamp)`` for feedparser time tuples."""
     if not parsed_time:
         return "", None
     try:
         stamp = float(calendar.timegm(tuple(parsed_time)[:9]))
-        formatted = datetime.fromtimestamp(stamp, tz=timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+        formatted = datetime.fromtimestamp(stamp, tz=_UTC8).strftime("%Y-%m-%d %H:%M")
         return formatted, stamp
     except (TypeError, ValueError, OverflowError):
         return "", None
+
+
+def _format_iso_utc8(raw_date: str) -> tuple[str, float | None]:
+    """Parse an ISO-8601 / RFC-3339 date string into ``(UTC+8 formatted, UTC stamp)``."""
+    text = (raw_date or "").strip()
+    if not text:
+        return "", None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        dt_http = parse_http_datetime(raw_date)
+        if dt_http is None:
+            return "", None
+        dt = dt_http
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    stamp = dt.timestamp()
+    formatted = dt.astimezone(_UTC8).strftime("%Y-%m-%d %H:%M")
+    return formatted, stamp
 
 
 def _is_blocked_ip(
@@ -250,11 +316,7 @@ async def validate_url(
             raise SSRFBlockedError(f"域名 {host} 解析到受保护地址 {ip}，已拦截。")
     return cleaned
 
-_VERSION_DATE_RE = re.compile(
-    r"Version\s+([A-Za-z0-9._-]+(?:\s*-\s*v\d+)?)\s*\(\s*updated\s+([^)]+)\)",
-    re.IGNORECASE,
-)
-_TU_NUM_RE = re.compile(r"(?:/tu-(\d+)|Team\s+Update\s+(\d+))", re.IGNORECASE)
+
 _SPACE_RE = re.compile(r"\s+")
 
 
@@ -327,183 +389,13 @@ def resolve_proxy(plugin_proxy: str = "", data_dir: Path | None = None) -> str:
     return ""
 
 
-def _extract_li_version_date(li_tag: Any) -> tuple[str, str]:
-    """Extract ``(version, updated_date)`` from the direct text inside a ``<li>`` tag."""
-    parts: list[str] = []
-    for child in li_tag.children:
-        if getattr(child, "name", None) in ("ul", "details"):
-            break
-        if isinstance(child, str):
-            parts.append(child)
-        else:
-            parts.append(child.get_text(" ", strip=True))
-    line = _collapse_ws(" ".join(parts))
-    m = _VERSION_DATE_RE.search(line)
-    if m:
-        return _collapse_ws(m.group(1)), _collapse_ws(m.group(2))
-    return "", ""
-
-
-def _parse_tu_number(title: str, href: str) -> int | None:
-    for text in (href, title):
-        m = _TU_NUM_RE.search(text or "")
-        if m:
-            num_str = m.group(1) or m.group(2)
-            if num_str and num_str.isdigit():
-                return int(num_str)
-    return None
-
-
-def parse_ftc_game_html(
-    html: str,
-    *,
-    base_url: str = FTC_GAME_URL,
-    source_key: str = "ftc_gm",
-) -> list[FeedItem]:
-    """Parse live ``https://ftc-resources.firstinspires.org/ftc/game`` HTML.
-
-    Verified against live server-rendered JTE HTML structure:
-    ``table.resources-table`` rows where ``td[0]`` is the category label
-    (``Competition Manual`` / ``Team Updates``) and ``td[1]`` holds nested
-    ``<ul><li><a href=...>Title</a> - Version X (updated Mon D, YYYY)</li></ul>``.
-    """
-    soup = BeautifulSoup(html, "html.parser")
-    table = soup.find("table", class_="resources-table")
-    if table is None:
-        return []
-
-    manual_items: list[FeedItem] = []
-    tu_items: list[tuple[int, FeedItem]] = []
-    seen_ids: set[str] = set()
-
-    for tr in table.find_all("tr"):
-        tds = tr.find_all(["th", "td"], recursive=False)
-        if len(tds) < 2:
-            continue
-        category = _collapse_ws(tds[0].get_text(" ", strip=True)).lower()
-        body_td = tds[1]
-
-        if category == "competition manual":
-            for li in body_td.find_all("li"):
-                a = li.find("a", href=True, recursive=False)
-                if a is None:
-                    continue
-                href = str(a.get("href", "")).strip()
-                title = _collapse_ws(a.get_text(" ", strip=True))
-                if not href or ("/ftc/game/manual" not in href and "/ftc/game/cm-html" not in href):
-                    continue
-                version, updated_at = _extract_li_version_date(li)
-                if not version:
-                    continue
-                full_url = urljoin(base_url, href)
-                slug = href.rstrip("/").rsplit("/", 1)[-1]
-                item_id = f"ftc:manual:{slug}:{_collapse_ws(version).replace(' ', '')}"
-                if item_id in seen_ids:
-                    continue
-                seen_ids.add(item_id)
-                manual_items.append(
-                    FeedItem(
-                        source_key=source_key,
-                        item_id=item_id,
-                        title=title,
-                        url=full_url,
-                        version=version,
-                        published_at=updated_at,
-                        content_hash=_sha256_hex(f"{item_id}|{updated_at}|{full_url}"),
-                        excerpt=f"{title} — Version {version}" + (f" (updated {updated_at})" if updated_at else ""),
-                        category="manual",
-                    )
-                )
-
-        elif category == "team updates":
-            # Prefer the complete ``All Updates`` list inside <details> to avoid
-            # duplicate entries for Latest Team Update / Combined Team Update.
-            details_ul = None
-            details = body_td.find("details")
-            if details is not None:
-                details_ul = details.find("ul")
-            candidate_lis = details_ul.find_all("li", recursive=False) if details_ul is not None else body_td.find_all("li")
-            for li in candidate_lis:
-                a = li.find("a", href=True, recursive=False)
-                if a is None:
-                    continue
-                href = str(a.get("href", "")).strip()
-                title = _collapse_ws(a.get_text(" ", strip=True))
-                if not href or "/ftc/game/tu-" not in href:
-                    continue
-                if "tu-combined" in href or "tu-latest" in href:
-                    if details_ul is not None:
-                        continue
-                version, updated_at = _extract_li_version_date(li)
-                if not version:
-                    continue
-                full_url = urljoin(base_url, href)
-                slug = href.rstrip("/").rsplit("/", 1)[-1]
-                norm_ver = _collapse_ws(version).replace(" ", "")
-                item_id = f"ftc:tu:{slug}:{norm_ver}"
-                if item_id in seen_ids:
-                    continue
-                seen_ids.add(item_id)
-                tu_num = _parse_tu_number(title, href)
-                sort_key = tu_num if tu_num is not None else -1
-                tu_items.append(
-                    (
-                        sort_key,
-                        FeedItem(
-                            source_key=source_key,
-                            item_id=item_id,
-                            title=title,
-                            url=full_url,
-                            version=version,
-                            published_at=updated_at,
-                            content_hash=_sha256_hex(f"{item_id}|{updated_at}|{full_url}"),
-                            excerpt=f"{title} — Version {version}" + (f" (updated {updated_at})" if updated_at else ""),
-                            category="team_update",
-                        ),
-                    )
-                )
-
-    # Sort Team Updates newest-first by numeric TU index
-    tu_items.sort(key=lambda pair: pair[0], reverse=True)
-    return manual_items + [item for _, item in tu_items]
-
-
-def extract_pdf_excerpt(
-    pdf_bytes: bytes,
-    *,
-    max_pages: int = DEFAULT_FTC_PDF_MAX_PAGES,
-    max_chars: int = 5000,
-) -> str:
-    """Extract clean text excerpt from a PDF using ``pypdf`` if available."""
-    if PdfReader is None:
-        logger.warning("pypdf 不可用，无法提取 PDF 正文。")
-        return ""
-    if not pdf_bytes:
-        return ""
-    try:
-        reader = PdfReader(io.BytesIO(pdf_bytes))
-        chunks: list[str] = []
-        total = 0
-        for page in reader.pages[: max(1, max_pages)]:
-            txt = (page.extract_text() or "").strip()
-            if not txt:
-                continue
-            chunks.append(txt)
-            total += len(txt)
-            if total >= max_chars:
-                break
-        return "\n\n".join(chunks).strip()[:max_chars]
-    except Exception as exc:  # noqa: BLE001 - malformed PDFs vary widely
-        logger.warning("PDF 文本提取失败: %s", exc)
-        return ""
-
-
 def parse_rss_feed(
     content: bytes,
     *,
     url: str,
     source_key: str,
     max_excerpt_chars: int = 2000,
+    category: str = "rss",
 ) -> FetchResult:
     """Parse RSS/Atom bytes (sync; call via ``asyncio.to_thread`` from async code)."""
     parsed = feedparser.parse(content)
@@ -522,7 +414,8 @@ def parse_rss_feed(
         raw_id = str(entry.get("id") or entry.get("guid") or link).strip()
         if not raw_id:
             raw_id = f"{title}|{published}"
-        item_id = f"rss:{_sha256_hex(raw_id)[:16]}"
+        prefix = "ghrel" if category == "github_releases" else "rss"
+        item_id = f"{prefix}:{_sha256_hex(raw_id)[:16]}"
         if item_id in seen_ids or (link and link in seen_links):
             continue
         seen_ids.add(item_id)
@@ -568,10 +461,161 @@ def parse_rss_feed(
                 published_at=published,
                 content_hash=content_hash,
                 excerpt=excerpt,
-                category="rss",
+                category=category,
                 image_url=image_url,
             ),
         ))
+    rows.sort(key=lambda row: (row[0], -row[1]), reverse=True)
+    items = [row[2] for row in rows]
+    return FetchResult(
+        items=items,
+        not_modified=False,
+        content_hash=_sha256_hex("|".join(i.content_hash for i in items)),
+        status_code=200,
+    )
+
+
+def parse_json_feed(
+    content: bytes,
+    *,
+    url: str,
+    source_key: str,
+    max_excerpt_chars: int = 2000,
+) -> FetchResult:
+    """Parse JSON Feed 1.0/1.1 bytes into normalized ``FetchResult``."""
+    try:
+        data = json.loads(content.decode("utf-8", errors="replace"))
+    except ValueError as exc:
+        raise ValueError(f"JSON Feed 解析失败: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise ValueError("JSON Feed 缺少有效的 items 数组。")
+
+    feed_title = _collapse_ws(str(data.get("title") or ""))
+    home_url = str(data.get("home_page_url") or url).strip() or url
+    rows: list[tuple[float, int, FeedItem]] = []
+    seen_ids: set[str] = set()
+    seen_links: set[str] = set()
+
+    for order, entry in enumerate(data.get("items") or []):
+        if not isinstance(entry, dict):
+            continue
+        raw_link = str(entry.get("url") or entry.get("external_url") or home_url).strip()
+        link = clean_tracking_params(urljoin(home_url, raw_link)) or url
+        title = _collapse_ws(str(entry.get("title") or ""))
+        content_text = str(entry.get("content_text") or "").strip()
+        content_html = str(entry.get("content_html") or "").strip()
+        summary = str(entry.get("summary") or "").strip()
+        if content_text:
+            excerpt = _collapse_ws(content_text)[:max_excerpt_chars]
+        elif content_html:
+            excerpt = _html_to_text(content_html, max_chars=max_excerpt_chars)
+        else:
+            excerpt = _collapse_ws(summary)[:max_excerpt_chars]
+        if not title:
+            title = (excerpt[:80] or "(无标题)").strip()
+
+        raw_date = str(entry.get("date_published") or entry.get("date_modified") or "").strip()
+        formatted, stamp = _format_iso_utc8(raw_date)
+        published = formatted or raw_date
+
+        raw_id = str(entry.get("id") or link or f"{title}|{published}").strip()
+        item_id = f"jf:{_sha256_hex(raw_id)[:16]}"
+        if item_id in seen_ids or (link and link != home_url and link in seen_links):
+            continue
+        seen_ids.add(item_id)
+        if link:
+            seen_links.add(link)
+
+        raw_image = str(entry.get("image") or entry.get("banner_image") or "").strip()
+        image_url = urljoin(link, raw_image) if raw_image else ""
+        content_hash = _sha256_hex(f"{title}|{link}|{published}|{excerpt[:300]}")
+        rows.append((
+            stamp if stamp is not None else -1.0,
+            order,
+            FeedItem(
+                source_key=source_key,
+                item_id=item_id,
+                title=title,
+                url=link,
+                version=feed_title,
+                published_at=published,
+                content_hash=content_hash,
+                excerpt=excerpt,
+                category="json_feed",
+                image_url=image_url,
+            ),
+        ))
+
+    rows.sort(key=lambda row: (row[0], -row[1]), reverse=True)
+    items = [row[2] for row in rows]
+    return FetchResult(
+        items=items,
+        not_modified=False,
+        content_hash=_sha256_hex("|".join(i.content_hash for i in items)),
+        status_code=200,
+    )
+
+
+def parse_github_releases_json(
+    content: bytes,
+    *,
+    owner: str,
+    repo: str,
+    source_key: str,
+    max_excerpt_chars: int = 2000,
+) -> FetchResult:
+    """Parse GitHub REST API ``/repos/{owner}/{repo}/releases`` JSON array."""
+    try:
+        data = json.loads(content.decode("utf-8", errors="replace"))
+    except ValueError as exc:
+        raise ValueError(f"GitHub Releases JSON 解析失败: {exc}") from exc
+    if not isinstance(data, list):
+        raise ValueError("GitHub Releases 响应不是列表。")
+
+    rows: list[tuple[float, int, FeedItem]] = []
+    seen_ids: set[str] = set()
+    repo_label = f"{owner}/{repo}"
+    default_url = f"https://github.com/{owner}/{repo}/releases"
+
+    for order, rel in enumerate(data):
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        tag = str(rel.get("tag_name") or "").strip()
+        name = _collapse_ws(str(rel.get("name") or tag or "(未命名版本)"))
+        if tag and tag.lower() not in name.lower():
+            title = f"{name} ({tag})"
+        else:
+            title = name
+        if rel.get("prerelease"):
+            title = f"[Pre-release] {title}"
+        link = clean_tracking_params(str(rel.get("html_url") or default_url).strip()) or default_url
+        raw_date = str(rel.get("published_at") or rel.get("created_at") or "").strip()
+        formatted, stamp = _format_iso_utc8(raw_date)
+        published = formatted or raw_date
+        body = str(rel.get("body") or "").strip()
+        excerpt = _collapse_ws(body)[:max_excerpt_chars]
+        rel_id = str(rel.get("id") or tag or link).strip()
+        item_id = f"ghrel:{_sha256_hex(f'{repo_label}:{rel_id}')[:16]}"
+        if item_id in seen_ids:
+            continue
+        seen_ids.add(item_id)
+        content_hash = _sha256_hex(f"{title}|{tag}|{link}|{published}|{excerpt[:300]}")
+        rows.append((
+            stamp if stamp is not None else -1.0,
+            order,
+            FeedItem(
+                source_key=source_key,
+                item_id=item_id,
+                title=title,
+                url=link,
+                version=tag or repo_label,
+                published_at=published,
+                content_hash=content_hash,
+                excerpt=excerpt,
+                category="github_releases",
+            ),
+        ))
+
     rows.sort(key=lambda row: (row[0], -row[1]), reverse=True)
     items = [row[2] for row in rows]
     return FetchResult(
@@ -602,6 +646,7 @@ def _extract_webpage_snapshot(raw_html: str, page_url: str, css_selector: str = 
         root = soup.find("main") or soup.find("article") or soup.body or soup
         extracted = _collapse_ws(root.get_text(" ", strip=True))
     return page_title, extracted, links
+
 
 class UpdateFetcher:
     """Reusable async HTTP fetcher supporting proxy fallback, retries, and MockTransport."""
@@ -671,6 +716,52 @@ class UpdateFetcher:
             extensions=raw.extensions,
         )
 
+    async def _request_head(
+        self,
+        url: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        """HEAD with SSRF-safe manual redirects and transient retries (does not raise on 4xx)."""
+        client = self._get_client()
+        headers = dict(extra_headers or {})
+        last_exc: Exception | None = None
+        for attempt in range(1, self.request_attempts + 1):
+            try:
+                current = await validate_url(url, resolver=self._resolver)
+                resp: httpx.Response | None = None
+                retry_status = False
+                for _ in range(MAX_REDIRECTS + 1):
+                    await validate_url(current, resolver=self._resolver)
+                    raw = await client.head(current, headers=headers, follow_redirects=False)
+                    if raw.status_code in _REDIRECT_STATUSES:
+                        loc = (raw.headers.get("location") or "").strip()
+                        if not loc:
+                            raise SSRFBlockedError("重定向响应缺少 Location。")
+                        current = await validate_url(urljoin(current, loc), resolver=self._resolver)
+                        continue
+                    if raw.status_code >= 500 and attempt < self.request_attempts:
+                        retry_status = True
+                    else:
+                        resp = raw
+                    break
+                if retry_status:
+                    await asyncio.sleep(0.5 * attempt)
+                    continue
+                if resp is None:
+                    raise SSRFBlockedError(f"重定向次数超过上限 ({MAX_REDIRECTS})。")
+                return resp
+            except SSRFBlockedError:
+                raise
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+                if attempt < self.request_attempts:
+                    await asyncio.sleep(0.5 * attempt)
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
     async def _request_get(
         self,
         url: str,
@@ -678,10 +769,11 @@ class UpdateFetcher:
         etag: str = "",
         last_modified: str = "",
         max_bytes: int = MAX_RESPONSE_BYTES,
+        extra_headers: dict[str, str] | None = None,
     ) -> httpx.Response:
         """GET with SSRF-safe manual redirects, retries, and a streaming size cap."""
         client = self._get_client()
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = dict(extra_headers or {})
         if etag:
             headers["If-None-Match"] = etag
         if last_modified:
@@ -728,92 +820,6 @@ class UpdateFetcher:
         assert last_exc is not None
         raise last_exc
 
-    async def fetch_ftc_gm(
-        self,
-        url: str = FTC_GAME_URL,
-        *,
-        source_key: str = "ftc_gm",
-        etag: str = "",
-        last_modified: str = "",
-    ) -> FetchResult:
-        """Fetch and parse the FTC Current Game and Season Materials page."""
-        target = (url or "").strip() or FTC_GAME_URL
-        resp = await self._request_get(target, etag=etag, last_modified=last_modified)
-        if resp.status_code == 304:
-            return FetchResult(
-                items=[],
-                not_modified=True,
-                etag=resp.headers.get("etag", etag),
-                last_modified=resp.headers.get("last-modified", last_modified),
-                status_code=304,
-                final_url=str(resp.url),
-            )
-        items = await asyncio.to_thread(
-            parse_ftc_game_html,
-            resp.text,
-            base_url=str(resp.url),
-            source_key=source_key,
-        )
-        return FetchResult(
-            items=items,
-            not_modified=False,
-            etag=resp.headers.get("etag", ""),
-            last_modified=resp.headers.get("last-modified", ""),
-            content_hash=_sha256_hex("|".join(i.item_id for i in items)),
-            status_code=resp.status_code,
-            final_url=str(resp.url),
-        )
-
-    async def fetch_ftc_pdf_excerpt(
-        self,
-        url: str,
-        *,
-        max_bytes: int = MAX_FTC_PDF_BYTES,
-        max_pages: int = DEFAULT_FTC_PDF_MAX_PAGES,
-        max_chars: int = 5000,
-    ) -> str:
-        """Download a Team Update PDF (<=8 MB, <=10 pages) and extract text excerpt."""
-        client = self._get_client()
-        try:
-            current = await validate_url(url, resolver=self._resolver)
-            for _ in range(MAX_REDIRECTS + 1):
-                await validate_url(current, resolver=self._resolver)
-                async with client.stream("GET", current, follow_redirects=False) as resp:
-                    if resp.status_code in _REDIRECT_STATUSES:
-                        loc = (resp.headers.get("location") or "").strip()
-                        if not loc:
-                            logger.warning("PDF 下载重定向缺少 Location: %s", current)
-                            return ""
-                        current = await validate_url(urljoin(current, loc), resolver=self._resolver)
-                        continue
-                    resp.raise_for_status()
-                    ct = (resp.headers.get("content-type") or "").lower()
-                    if ct and "pdf" not in ct and "octet-stream" not in ct:
-                        logger.warning("FTC Team Update 链接不是 PDF（content-type=%s）: %s", ct, current)
-                        return ""
-                    cl = resp.headers.get("content-length")
-                    if cl and cl.isdigit() and int(cl) > max_bytes:
-                        logger.warning("FTC PDF 超过 %d 字节上限（content-length=%s），跳过: %s", max_bytes, cl, current)
-                        return ""
-                    buf = bytearray()
-                    async for chunk in resp.aiter_bytes():
-                        buf.extend(chunk)
-                        if len(buf) > max_bytes:
-                            logger.warning("FTC PDF 超过 %d 字节上限，已中止读取: %s", max_bytes, current)
-                            return ""
-                payload = bytes(buf)
-                if not payload.startswith(b"%PDF-"):
-                    logger.warning("FTC PDF 下载内容缺少 %%PDF- 魔数（content-type=%s），跳过: %s", ct, current)
-                    return ""
-                return await asyncio.to_thread(
-                    extract_pdf_excerpt, payload, max_pages=max_pages, max_chars=max_chars
-                )
-            logger.warning("PDF 下载重定向次数超过上限 (%d): %s", MAX_REDIRECTS, url)
-            return ""
-        except Exception as exc:  # noqa: BLE001 - one bad PDF must not break the poll
-            logger.warning("FTC PDF 下载/提取失败 %s: %s", url, exc)
-            return ""
-
     async def fetch_rss(
         self,
         url: str,
@@ -845,6 +851,112 @@ class UpdateFetcher:
         result.last_modified = resp.headers.get("last-modified", "")
         result.status_code = resp.status_code
         result.final_url = str(resp.url)
+        return result
+
+    async def fetch_json_feed(
+        self,
+        url: str,
+        *,
+        source_key: str,
+        etag: str = "",
+        last_modified: str = "",
+        max_excerpt_chars: int = 2000,
+    ) -> FetchResult:
+        """Fetch and parse a JSON Feed 1.0/1.1 endpoint."""
+        resp = await self._request_get(
+            url,
+            etag=etag,
+            last_modified=last_modified,
+            extra_headers={"Accept": "application/feed+json, application/json;q=0.9"},
+        )
+        if resp.status_code == 304:
+            return FetchResult(
+                items=[],
+                not_modified=True,
+                etag=resp.headers.get("etag", etag),
+                last_modified=resp.headers.get("last-modified", last_modified),
+                status_code=304,
+                final_url=str(resp.url),
+            )
+        result = await asyncio.to_thread(
+            parse_json_feed,
+            resp.content,
+            url=str(resp.url),
+            source_key=source_key,
+            max_excerpt_chars=max_excerpt_chars,
+        )
+        result.etag = resp.headers.get("etag", "")
+        result.last_modified = resp.headers.get("last-modified", "")
+        result.status_code = resp.status_code
+        result.final_url = str(resp.url)
+        return result
+
+    async def fetch_github_releases(
+        self,
+        url_or_slug: str,
+        *,
+        source_key: str,
+        etag: str = "",
+        last_modified: str = "",
+        max_excerpt_chars: int = 2000,
+    ) -> FetchResult:
+        """Fetch GitHub Releases via public REST API (with ETag) and fall back to ``.atom``."""
+        owner, repo = parse_github_repo(url_or_slug)
+        api_url = f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=10"
+        atom_url = f"https://github.com/{owner}/{repo}/releases.atom"
+        try:
+            resp = await self._request_get(
+                api_url,
+                etag=etag,
+                last_modified=last_modified,
+                extra_headers={"Accept": "application/vnd.github+json"},
+            )
+            if resp.status_code == 304:
+                return FetchResult(
+                    items=[],
+                    not_modified=True,
+                    etag=resp.headers.get("etag", etag),
+                    last_modified=resp.headers.get("last-modified", last_modified),
+                    status_code=304,
+                    final_url=str(resp.url),
+                )
+            result = await asyncio.to_thread(
+                parse_github_releases_json,
+                resp.content,
+                owner=owner,
+                repo=repo,
+                source_key=source_key,
+                max_excerpt_chars=max_excerpt_chars,
+            )
+            result.etag = resp.headers.get("etag", "")
+            result.last_modified = resp.headers.get("last-modified", "")
+            result.status_code = resp.status_code
+            result.final_url = str(resp.url)
+            return result
+        except SSRFBlockedError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - intentional fallback to public Atom feed
+            logger.warning(
+                "GitHub Releases API 获取 %s/%s 失败，回退 releases.atom (%s: %s)",
+                owner,
+                repo,
+                type(exc).__name__,
+                exc,
+            )
+
+        atom_resp = await self._request_get(atom_url)
+        result = await asyncio.to_thread(
+            parse_rss_feed,
+            atom_resp.content,
+            url=str(atom_resp.url),
+            source_key=source_key,
+            max_excerpt_chars=max_excerpt_chars,
+            category="github_releases",
+        )
+        result.etag = atom_resp.headers.get("etag", "")
+        result.last_modified = atom_resp.headers.get("last-modified", "")
+        result.status_code = atom_resp.status_code
+        result.final_url = str(atom_resp.url)
         return result
 
     async def fetch_image_bytes(self, url: str, max_bytes: int = 3 * 1024 * 1024) -> bytes:

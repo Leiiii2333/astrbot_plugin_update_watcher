@@ -12,7 +12,9 @@ let offContext = () => {};
 
 const state = reactive({
   plugin: 'astrbot_plugin_update_watcher',
+  version: '3.0.0',
   configured: {},
+  presets: [],
   subscriptions: [],
   delivery_states: [],
   history: [],
@@ -26,9 +28,36 @@ function notify(text, color = 'success') {
   snackbar.show = true;
 }
 
-const sourceLabels = { ftc_rules: 'FTC 规则版本更新', frc_rules: 'FRC 规则版本更新', ftc_gm: 'FTC 旧版汇总（兼容）', rss: 'RSS / Atom', webpage: '网页变更' };
-const sourceColors = { ftc_rules: 'green', frc_rules: 'orange', ftc_gm: 'orange', rss: 'indigo', webpage: 'green' };
-const cardColors = { blue: '#3370ff', orange: '#ff8800', indigo: '#5b5fc7', green: '#00a870', red: '#f54a45', turquoise: '#00b8a9', wathet: '#5bc0de', violet: '#7c4dff', grey: '#8f959e' };
+const sourceLabels = {
+  ftc_rules: 'FTC 规则更新',
+  frc_rules: 'FRC 规则更新',
+  rss: 'RSS / Atom',
+  github_releases: 'GitHub Releases',
+  json_feed: 'JSON Feed',
+  webpage: '网页变更',
+  ftc_gm: 'FTC 旧版（已移除）',
+};
+const sourceColors = {
+  ftc_rules: 'green',
+  frc_rules: 'orange',
+  rss: 'indigo',
+  github_releases: 'purple',
+  json_feed: 'cyan',
+  webpage: 'teal',
+  ftc_gm: 'grey',
+};
+const sourceOptions = [
+  { title: 'FTC 规则版本更新（官方 HTML）', value: 'ftc_rules' },
+  { title: 'FRC 规则版本更新（HTML 优先 / PDF 回退）', value: 'frc_rules' },
+  { title: 'RSS / Atom', value: 'rss' },
+  { title: 'GitHub Releases', value: 'github_releases' },
+  { title: 'JSON Feed (1.0/1.1)', value: 'json_feed' },
+  { title: '网页变更（CSS 选择器）', value: 'webpage' },
+];
+const cardColors = {
+  blue: '#3370ff', orange: '#ff8800', indigo: '#5b5fc7', green: '#00a870',
+  red: '#f54a45', turquoise: '#00b8a9', wathet: '#5bc0de', violet: '#7c4dff', grey: '#8f959e',
+};
 
 const activeSubs = computed(() => state.subscriptions.filter((s) => s.enabled).length);
 const trippedCount = computed(() => state.delivery_states.filter((d) => d.tripped).length);
@@ -38,7 +67,9 @@ async function loadState() {
   try {
     const data = await apiGet('state');
     state.plugin = data.plugin || state.plugin;
+    state.version = data.version || state.version;
     state.configured = data.configured || {};
+    state.presets = data.presets || [];
     state.subscriptions = data.subscriptions || [];
     state.delivery_states = data.delivery_states || [];
     state.history = data.history || [];
@@ -60,36 +91,67 @@ function fmtTs(ts) {
 
 const editDialog = reactive({
   open: false, isNew: true, saving: false,
-  form: { id: null, source_type: 'ftc_rules', url: '', name: '', css_selector: '', umo: '', summary_enabled: true, enabled: true },
+  form: {
+    id: null, source_type: 'ftc_rules', url: '', name: '', css_selector: '',
+    umo: '', include_keywords: '', exclude_keywords: '', poll_interval_minutes: '',
+    summary_enabled: true, enabled: true,
+  },
 });
 
 function openNew() {
   Object.assign(editDialog, {
     open: true, isNew: true,
-    form: { id: null, source_type: 'ftc_rules', url: '', name: '', css_selector: '', umo: '', summary_enabled: true, enabled: true },
+    form: {
+      id: null, source_type: 'ftc_rules', url: '', name: '', css_selector: '',
+      umo: '', include_keywords: '', exclude_keywords: '', poll_interval_minutes: '',
+      summary_enabled: true, enabled: true,
+    },
   });
 }
+
+function applyPreset(preset) {
+  editDialog.form.source_type = preset.source_type;
+  editDialog.form.url = preset.url || '';
+  editDialog.form.name = preset.name || '';
+  if (preset.source_type !== 'webpage') editDialog.form.css_selector = '';
+}
+
 function openEdit(sub) {
   Object.assign(editDialog, {
     open: true, isNew: false,
     form: {
-      id: sub.id, source_type: sub.source_type, url: sub.url, name: sub.name || '',
-      css_selector: sub.css_selector || '', umo: '', summary_enabled: !!sub.summary_enabled, enabled: !!sub.enabled,
+      id: sub.id,
+      source_type: sub.source_type,
+      url: sub.url,
+      name: sub.name || '',
+      css_selector: sub.css_selector || '',
+      umo: sub.umo_masked || '',
+      include_keywords: (sub.include_keywords || []).join(', '),
+      exclude_keywords: (sub.exclude_keywords || []).join(', '),
+      poll_interval_minutes: sub.poll_interval_minutes ? String(sub.poll_interval_minutes) : '',
+      summary_enabled: !!sub.summary_enabled,
+      enabled: !!sub.enabled,
     },
   });
 }
+
 function onTypeChange() {
-  if (['ftc_gm', 'ftc_rules', 'frc_rules'].includes(editDialog.form.source_type)) {
+  if (['ftc_rules', 'frc_rules'].includes(editDialog.form.source_type)) {
     editDialog.form.url = '';
     editDialog.form.css_selector = '';
-  } else if (editDialog.form.source_type === 'rss') {
+  } else if (editDialog.form.source_type !== 'webpage') {
     editDialog.form.css_selector = '';
   }
 }
+
 async function saveSubscription() {
   const f = editDialog.form;
-  if (!['ftc_gm', 'ftc_rules', 'frc_rules'].includes(f.source_type) && !/^https?:\/\//i.test(f.url || '')) {
+  if (!['ftc_rules', 'frc_rules', 'github_releases'].includes(f.source_type) && !/^https?:\/\//i.test(f.url || '')) {
     notify('请填写 http(s) 开头的 URL', 'error');
+    return;
+  }
+  if (f.source_type === 'github_releases' && !(f.url || '').trim()) {
+    notify('请填写 owner/repo 或 GitHub 仓库 URL', 'error');
     return;
   }
   if (editDialog.isNew && (!f.umo || f.umo.split(':').length < 3)) {
@@ -99,9 +161,17 @@ async function saveSubscription() {
   editDialog.saving = true;
   try {
     const payload = {
-      id: f.id, source_type: f.source_type, url: ['ftc_rules', 'frc_rules'].includes(f.source_type) ? '' : (f.url || ''), name: f.name || '',
+      id: f.id,
+      source_type: f.source_type,
+      url: ['ftc_rules', 'frc_rules'].includes(f.source_type) ? '' : (f.url || ''),
+      name: f.name || '',
       css_selector: f.source_type === 'webpage' ? (f.css_selector || '') : '',
-      umo: f.umo || '', summary_enabled: !!f.summary_enabled, enabled: !!f.enabled,
+      umo: editDialog.isNew ? (f.umo || '') : '',
+      include_keywords: f.include_keywords || '',
+      exclude_keywords: f.exclude_keywords || '',
+      poll_interval_minutes: (f.poll_interval_minutes || '').trim() ? Number(f.poll_interval_minutes) : null,
+      summary_enabled: !!f.summary_enabled,
+      enabled: !!f.enabled,
     };
     await apiPost('subscriptions/save', payload);
     editDialog.open = false;
@@ -148,12 +218,40 @@ async function triggerSub(sub) {
   try {
     const res = await apiPost('trigger', { id: sub.id });
     const st = res.stats || {};
-    notify(`检查完成：新推送 ${st.sent_items || 0} 条，顺延 ${st.deferred_items || 0} 条，失败 ${st.failed_sends || 0} 条`, (st.errors && st.errors.length) ? 'warning' : 'success');
+    notify(`检查完成：新推送 ${st.sent_items || 0} 条，过滤 ${st.filtered_items || 0} 条，失败 ${st.failed_sends || 0} 条`, (st.errors && st.errors.length) ? 'warning' : 'success');
     await loadState();
   } catch (error) {
     notify(error?.message || String(error), 'error');
   } finally {
     busyId.value = null;
+  }
+}
+
+const busyRuleKey = ref('');
+async function triggerRuleSource(rs) {
+  busyRuleKey.value = `check:${rs.key}`;
+  try {
+    const res = await apiPost('trigger', { source_key: rs.key });
+    const st = res.stats || {};
+    notify(`${rs.label} 检查完成：新基线 ${st.rule_baselines || 0}，差异 ${st.rule_updates_detected || 0}，推送 ${st.rule_notifications_sent || 0}`, (st.errors && st.errors.length) ? 'warning' : 'success');
+    await loadState();
+  } catch (error) {
+    notify(error?.message || String(error), 'error');
+  } finally {
+    busyRuleKey.value = '';
+  }
+}
+
+async function backfillRuleSource(rs) {
+  busyRuleKey.value = `backfill:${rs.key}`;
+  try {
+    const res = await apiPost('rule_backfill', { source_key: rs.key, with_ai: false });
+    notify(`${rs.label} 往期 TU 回溯完成：新增归档 ${res.archived || 0} 期，跳过已有 ${res.skipped || 0} 期，失败 ${res.failed || 0} 期`, res.failed ? 'warning' : 'success');
+    await loadState();
+  } catch (error) {
+    notify(error?.message || String(error), 'error');
+  } finally {
+    busyRuleKey.value = '';
   }
 }
 
@@ -182,17 +280,64 @@ function buttonColumns(el) {
 }
 
 const ruleDiff = reactive({ open: false, loading: false, title: '', markdown: '', found: false, message: '' });
-async function openRuleDiff(rs) {
-  ruleDiff.open = true; ruleDiff.loading = true; ruleDiff.title = rs.label; ruleDiff.markdown = ''; ruleDiff.found = false; ruleDiff.message = '';
+async function openRuleDiff(rs, filename = '') {
+  ruleDiff.open = true; ruleDiff.loading = true; ruleDiff.title = filename ? `${rs.label} (${filename})` : rs.label;
+  ruleDiff.markdown = ''; ruleDiff.found = false; ruleDiff.message = '';
   try {
-    const res = await apiGet('rule_diff', { source_key: rs.key });
+    const params = filename ? { source_key: rs.key, filename } : { source_key: rs.key };
+    const res = await apiGet('rule_diff', params);
     ruleDiff.found = !!res.found;
     ruleDiff.markdown = res.markdown || '';
-    ruleDiff.message = res.found ? '' : '还没有可查看的规则差异报告（首次基线和无差异更新不会生成通知）。';
+    ruleDiff.message = res.found ? '' : '还没有可查看的规则差异报告（首次基线、跨格式重建与无差异更新不生成报告）。';
   } catch (error) {
     ruleDiff.message = error?.message || String(error);
   } finally {
     ruleDiff.loading = false;
+  }
+}
+
+const timelineDlg = reactive({
+  open: false, loading: false, analyzingVer: '', source: null,
+  query: '', timeline: [], hits: [], history_versions: [], error: '',
+});
+
+async function loadTimeline() {
+  if (!timelineDlg.source) return;
+  timelineDlg.loading = true;
+  timelineDlg.error = '';
+  try {
+    const res = await apiGet('rule_timeline', {
+      source_key: timelineDlg.source.key,
+      query: (timelineDlg.query || '').trim(),
+    });
+    timelineDlg.timeline = res.timeline || [];
+    timelineDlg.hits = res.hits || [];
+    timelineDlg.history_versions = res.history_versions || [];
+  } catch (error) {
+    timelineDlg.error = error?.message || String(error);
+  } finally {
+    timelineDlg.loading = false;
+  }
+}
+
+async function openTimeline(rs) {
+  timelineDlg.source = rs;
+  timelineDlg.query = '';
+  timelineDlg.open = true;
+  await loadTimeline();
+}
+
+async function analyzeTu(version) {
+  if (!timelineDlg.source) return;
+  timelineDlg.analyzingVer = version;
+  try {
+    await apiPost('rule_analyze_tu', { source_key: timelineDlg.source.key, version });
+    notify(`已完成 ${version} 摘要分析并缓存`);
+    await loadTimeline();
+  } catch (error) {
+    notify(error?.message || String(error), 'error');
+  } finally {
+    timelineDlg.analyzingVer = '';
   }
 }
 
@@ -255,11 +400,15 @@ onBeforeUnmount(() => offContext());
       <v-container fluid class="pa-4 pa-md-6" style="max-width: 1440px">
         <div class="d-flex flex-wrap align-center ga-3 mb-4">
           <div>
-            <div class="text-h5 font-weight-bold">更新监控控制台</div>
-            <div class="text-caption text-medium-emphasis">FTC / FRC 官方规则版本对比与 AI 摘要推送 · 附带 RSS / 网页订阅</div>
+            <div class="text-h5 font-weight-bold">更新监控控制台 <v-chip size="x-small" color="primary" variant="tonal" class="ml-1">v{{ state.version }}</v-chip></div>
+            <div class="text-caption text-medium-emphasis">FTC / FRC 官方 HTML 规则演变对比、往期 TU 回溯 · RSS / GitHub Releases / JSON Feed / 网页监控</div>
           </div>
           <v-spacer />
           <v-chip color="primary" variant="tonal" size="small">订阅 {{ state.subscriptions.length }} · 启用 {{ activeSubs }}</v-chip>
+          <v-chip v-if="state.configured.quiet_hours_enabled" :color="state.configured.in_quiet_hours ? 'indigo' : 'grey'" variant="tonal" size="small">
+            免打扰 {{ state.configured.quiet_hours_start }}–{{ state.configured.quiet_hours_end }}
+            <span v-if="state.configured.quiet_queue_count"> · 暂存 {{ state.configured.quiet_queue_count }}</span>
+          </v-chip>
           <v-chip v-if="trippedCount" color="error" variant="tonal" size="small">熔断 {{ trippedCount }}</v-chip>
           <v-btn variant="tonal" prepend-icon="mdi-refresh" :loading="refreshing" @click="loadState">刷新</v-btn>
           <v-btn color="primary" prepend-icon="mdi-plus" @click="openNew">新增订阅</v-btn>
@@ -269,30 +418,40 @@ onBeforeUnmount(() => offContext());
         <v-progress-linear v-if="loading" indeterminate color="primary" class="mb-4" />
 
         <v-tabs v-model="tab" color="primary" class="mb-3">
-          <v-tab value="rules"><v-icon start>mdi-book-open-page-variant</v-icon>规则更新</v-tab>
+          <v-tab value="rules"><v-icon start>mdi-book-open-page-variant</v-icon>规则更新与历程</v-tab>
           <v-tab value="subs"><v-icon start>mdi-rss</v-icon>订阅管理</v-tab>
           <v-tab value="health"><v-icon start>mdi-heart-pulse</v-icon>投递状态与历史</v-tab>
         </v-tabs>
 
         <v-window v-model="tab">
           <v-window-item value="rules">
-            <v-alert type="info" variant="tonal" class="mb-4" text="FTC / FRC 开关在 AstrBot 插件设置中控制；首次拉到的当前版本完全静默，只有新旧版本可对比且出现规则差异时才会用 AI 生成摘要并推送给下方手动选择的目标。" />
+            <v-alert type="info" variant="tonal" class="mb-4" text="FTC 抓取官方 HTML（cm-html），FRC 优先探测 HTML 并在缺失或滞后时自动回退 PDF。跨格式切换与首次基线均静默；赛季中途可点「回溯往期 TU」一键归档历史 Team Update（默认不刷群、不批量调 AI）。" />
             <v-row dense>
               <v-col v-for="rs in state.rule_sources" :key="rs.key" cols="12" md="6">
                 <v-card>
                   <v-card-text>
-                    <div class="d-flex align-center ga-2 mb-2">
+                    <div class="d-flex flex-wrap align-center ga-2 mb-2">
                       <div class="text-h6">{{ rs.label }}</div>
-                      <v-chip size="x-small" :color="rs.enabled ? 'success' : 'grey'" variant="tonal">{{ rs.enabled ? '已在设置中启用' : '已在设置中关闭' }}</v-chip>
-                      <v-spacer />
-                      <v-btn size="small" variant="tonal" prepend-icon="mdi-file-compare" @click="openRuleDiff(rs)">最近差异</v-btn>
+                      <v-chip size="x-small" :color="rs.enabled ? 'success' : 'grey'" variant="tonal">{{ rs.enabled ? '已启用' : '已关闭' }}</v-chip>
+                      <v-chip v-if="rs.current_format" size="x-small" :color="rs.current_format === 'html' ? 'teal' : 'amber'" variant="flat">{{ rs.current_format.toUpperCase() }}</v-chip>
                     </div>
-                    <div class="d-flex flex-wrap ga-2 mb-2">
-                      <v-chip size="small" variant="tonal" color="primary">当前版：{{ rs.current_version || '尚无（首次拉取将静默建立基线）' }}</v-chip>
+                    <div class="d-flex flex-wrap ga-2 mb-3">
+                      <v-chip size="small" variant="tonal" color="primary">当前版：{{ rs.current_version || '尚无基线' }}</v-chip>
                       <v-chip size="small" variant="tonal">上一版：{{ rs.previous_version || '无' }}</v-chip>
+                      <v-chip size="small" variant="tonal" color="secondary">差异 {{ rs.diff_count || 0 }} · 往期 TU {{ rs.tu_archive_count || 0 }}</v-chip>
                       <v-chip v-if="rs.pending_version" size="small" variant="tonal" color="warning">待投递：{{ rs.pending_from_version }} → {{ rs.pending_version }}</v-chip>
                     </div>
-                    <div class="text-caption text-medium-emphasis">上次检查：{{ fmtTs(rs.last_checked_at) }} · 目标为空时只更新本地版本、不发送消息</div>
+                    <div class="d-flex flex-wrap ga-2 mb-2">
+                      <v-btn size="small" variant="tonal" prepend-icon="mdi-timeline-text-outline" @click="openTimeline(rs)">时间线与规则搜索</v-btn>
+                      <v-btn size="small" variant="tonal" prepend-icon="mdi-file-compare" @click="openRuleDiff(rs)">最近差异</v-btn>
+                      <v-btn size="small" variant="tonal" color="secondary" prepend-icon="mdi-history" :loading="busyRuleKey === `backfill:${rs.key}`" @click="backfillRuleSource(rs)">回溯往期 TU</v-btn>
+                      <v-btn size="small" variant="tonal" color="primary" prepend-icon="mdi-play" :loading="busyRuleKey === `check:${rs.key}`" @click="triggerRuleSource(rs)">立即检查</v-btn>
+                    </div>
+                    <div class="d-flex flex-wrap align-center ga-3 text-caption text-medium-emphasis">
+                      <span>上次检查：{{ fmtTs(rs.last_checked_at) }}</span>
+                      <a v-if="rs.manual_url" :href="rs.manual_url" target="_blank" rel="noopener noreferrer">新版手册</a>
+                      <a v-if="rs.tu_pdf_url" :href="rs.tu_pdf_url" target="_blank" rel="noopener noreferrer">当期官方 TU PDF</a>
+                    </div>
                     <div v-if="rs.last_error" class="text-caption text-error mt-1">{{ rs.last_error }}</div>
                   </v-card-text>
                 </v-card>
@@ -306,12 +465,12 @@ onBeforeUnmount(() => offContext());
                 <thead>
                   <tr>
                     <th style="width: 56px">#</th>
-                    <th>名称 / 来源</th>
+                    <th>名称 / 来源 / 过滤</th>
                     <th>目标（脱敏）</th>
                     <th>启用</th>
                     <th>LLM 摘要</th>
                     <th>状态</th>
-                    <th style="min-width: 250px">操作</th>
+                    <th style="min-width: 240px">操作</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -320,9 +479,14 @@ onBeforeUnmount(() => offContext());
                   </tr>
                   <tr v-for="sub in state.subscriptions" :key="sub.id">
                     <td>{{ sub.id }}</td>
-                    <td style="min-width: 220px">
+                    <td style="min-width: 240px">
                       <div class="font-weight-medium">{{ sub.name || sub.source_key }}</div>
-                      <v-chip size="x-small" :color="sourceColors[sub.source_type] || 'grey'" variant="tonal">{{ sourceLabels[sub.source_type] || sub.source_type }}</v-chip>
+                      <div class="d-flex flex-wrap ga-1 my-1">
+                        <v-chip size="x-small" :color="sourceColors[sub.source_type] || 'grey'" variant="tonal">{{ sourceLabels[sub.source_type] || sub.source_type }}</v-chip>
+                        <v-chip v-if="sub.poll_interval_minutes" size="x-small" variant="outlined">间隔 {{ sub.poll_interval_minutes }}m</v-chip>
+                        <v-chip v-if="sub.include_keywords?.length" size="x-small" color="success" variant="outlined">白名单 {{ sub.include_keywords.length }}</v-chip>
+                        <v-chip v-if="sub.exclude_keywords?.length" size="x-small" color="error" variant="outlined">黑名单 {{ sub.exclude_keywords.length }}</v-chip>
+                      </div>
                       <div class="text-caption text-medium-emphasis text-truncate" style="max-width: 360px" :title="sub.url">{{ sub.url }}</div>
                       <div v-if="sub.css_selector" class="text-caption">选择器：<code>{{ sub.css_selector }}</code></div>
                     </td>
@@ -335,9 +499,9 @@ onBeforeUnmount(() => offContext());
                       <div v-if="sub.last_error" class="text-caption text-error text-truncate" style="max-width: 220px" :title="sub.last_error">{{ sub.last_error }}</div>
                     </td>
                     <td>
-                      <v-btn size="small" variant="text" icon="mdi-pencil" title="编辑" @click="openEdit(sub)" />
-                      <v-btn size="small" variant="text" icon="mdi-eye-outline" title="预览飞书卡片" @click="openPreview(sub)" />
-                      <v-btn size="small" variant="text" icon="mdi-play" title="立即检查并推送" :loading="busyId === sub.id" @click="triggerSub(sub)" />
+                      <v-btn size="small" variant="text" icon="mdi-pencil" title="编辑" :disabled="sub.source_type === 'ftc_gm'" @click="openEdit(sub)" />
+                      <v-btn size="small" variant="text" icon="mdi-eye-outline" title="预览飞书卡片" :disabled="sub.source_type === 'ftc_gm'" @click="openPreview(sub)" />
+                      <v-btn size="small" variant="text" icon="mdi-play" title="立即检查并推送" :loading="busyId === sub.id" :disabled="sub.source_type === 'ftc_gm'" @click="triggerSub(sub)" />
                       <v-btn size="small" variant="text" icon="mdi-lock-reset" title="复位该目标熔断/退避" @click="resetSub(sub)" />
                       <v-btn size="small" variant="text" color="error" icon="mdi-delete-outline" title="删除" @click="askDelete(sub)" />
                     </td>
@@ -386,18 +550,34 @@ onBeforeUnmount(() => offContext());
         </v-window>
       </v-container>
 
-      <v-dialog v-model="editDialog.open" max-width="680">
+      <v-dialog v-model="editDialog.open" max-width="720">
         <v-card :title="editDialog.isNew ? '新增订阅' : `编辑订阅 #${editDialog.form.id}`">
           <v-card-text>
-            <v-select v-model="editDialog.form.source_type" :items="[{title:'FTC 规则版本更新（Competition Manual）', value:'ftc_rules'}, {title:'FRC 规则版本更新（Game Manual）', value:'frc_rules'}, {title:'RSS / Atom', value:'rss'}, {title:'网页变更', value:'webpage'}, {title:'FTC 旧版汇总（兼容）', value:'ftc_gm'}]" item-title="title" item-value="value" label="订阅类型" :disabled="!editDialog.isNew" @update:model-value="onTypeChange" />
-            <v-text-field v-model="editDialog.form.name" label="名称（可选）" placeholder="例如：FTC 官方更新 / 学校公告" />
-            <v-text-field v-if="!['ftc_gm', 'ftc_rules', 'frc_rules'].includes(editDialog.form.source_type)" v-model="editDialog.form.url" label="URL" placeholder="https://example.com/feed.xml" />
-            <v-alert v-else-if="editDialog.form.source_type === 'ftc_rules'" type="info" variant="tonal" density="compact" text="FTC Competition Manual 官方入口由插件自动发现，无需填写 URL。" />
-            <v-alert v-else-if="editDialog.form.source_type === 'frc_rules'" type="info" variant="tonal" density="compact" text="FRC Game Manual 官方赛季材料入口由插件自动发现，无需填写 URL。" />
-            <v-alert v-else type="info" variant="tonal" density="compact" text="FTC 旧版汇总（规则手册 + Team Updates），保留兼容旧订阅。" />
+            <div v-if="editDialog.isNew && state.presets.length" class="mb-3">
+              <div class="text-caption text-medium-emphasis mb-1">快捷预设（点击一键填充）：</div>
+              <div class="d-flex flex-wrap ga-1">
+                <v-chip v-for="p in state.presets" :key="p.label" size="small" variant="tonal" color="primary" @click="applyPreset(p)">{{ p.label }}</v-chip>
+              </div>
+            </div>
+            <v-select v-model="editDialog.form.source_type" :items="sourceOptions" item-title="title" item-value="value" label="订阅类型" :disabled="!editDialog.isNew" @update:model-value="onTypeChange" />
+            <v-text-field v-model="editDialog.form.name" label="名称（可选）" placeholder="例如：FTC 官方论坛 / WPILib 发版" />
+            <v-text-field v-if="!['ftc_rules', 'frc_rules'].includes(editDialog.form.source_type)" v-model="editDialog.form.url" :label="editDialog.form.source_type === 'github_releases' ? 'GitHub 仓库（owner/repo 或 URL）' : 'URL'" :placeholder="editDialog.form.source_type === 'github_releases' ? 'FIRST-Tech-Challenge/FtcRobotController' : 'https://example.com/feed.xml'" />
+            <v-alert v-else-if="editDialog.form.source_type === 'ftc_rules'" type="info" variant="tonal" density="compact" class="mb-3" text="FTC Competition Manual 官方 HTML 入口由插件自动发现，无需填写 URL。" />
+            <v-alert v-else type="info" variant="tonal" density="compact" class="mb-3" text="FRC Game Manual 由插件自动探测 HTML 并在滞后/缺失时回退 PDF，无需填写 URL。" />
             <v-text-field v-if="editDialog.form.source_type === 'webpage'" v-model="editDialog.form.css_selector" label="CSS 选择器（可选）" placeholder=".news-list 或 #content" />
-            <v-text-field v-if="editDialog.isNew" v-model="editDialog.form.umo" label="目标 UMO" placeholder="例如 aiocqhttp:GroupMessage:123456 或 RobotLab:FriendMessage:ou_xxx" />
-            <div v-else class="text-caption text-medium-emphasis mb-2">目标（只读）：{{ editDialog.form.umo || '' }}</div>
+            <v-text-field v-if="editDialog.isNew" v-model="editDialog.form.umo" label="目标 UMO" placeholder="例如 aiocqhttp:GroupMessage:123456 或 lark:GroupMessage:oc_xxx" />
+            <div v-else class="text-caption text-medium-emphasis mb-2">目标（只读）：{{ editDialog.form.umo }}</div>
+            <template v-if="!['ftc_rules', 'frc_rules'].includes(editDialog.form.source_type)">
+              <v-row dense>
+                <v-col cols="12" md="6">
+                  <v-text-field v-model="editDialog.form.include_keywords" label="关键词白名单（逗号分隔，留空不过滤）" placeholder="rules, inspection, SDK" density="compact" />
+                </v-col>
+                <v-col cols="12" md="6">
+                  <v-text-field v-model="editDialog.form.exclude_keywords" label="关键词黑名单（命中则跳过）" placeholder="广告, 水贴" density="compact" />
+                </v-col>
+              </v-row>
+              <v-text-field v-model="editDialog.form.poll_interval_minutes" label="独立轮询间隔（分钟，5–1440，留空继承全局）" type="number" min="5" max="1440" density="compact" />
+            </template>
             <div class="d-flex ga-6">
               <v-switch v-model="editDialog.form.enabled" label="启用" color="primary" hide-details />
               <v-switch v-model="editDialog.form.summary_enabled" label="使用 LLM 摘要" color="primary" hide-details />
@@ -418,8 +598,69 @@ onBeforeUnmount(() => offContext());
         </v-card>
       </v-dialog>
 
+      <v-dialog v-model="timelineDlg.open" max-width="920">
+        <v-card :title="`规则演变时间线与检索 · ${timelineDlg.source?.label || ''}`">
+          <v-card-text>
+            <div class="d-flex ga-2 mb-3">
+              <v-text-field v-model="timelineDlg.query" label="按规则编号或 TU 期次搜索（如 G101、R101、TU15）" density="compact" hide-details clearable @keyup.enter="loadTimeline" />
+              <v-btn color="primary" prepend-icon="mdi-magnify" :loading="timelineDlg.loading" @click="loadTimeline">检索</v-btn>
+            </div>
+            <v-alert v-if="timelineDlg.error" type="error" variant="tonal" class="mb-3" :text="timelineDlg.error" />
+            <v-progress-linear v-if="timelineDlg.loading" indeterminate color="primary" class="mb-3" />
+
+            <template v-if="timelineDlg.query && timelineDlg.query.trim()">
+              <div class="text-subtitle-2 mb-2">检索命中（{{ timelineDlg.hits.length }} 条）</div>
+              <v-alert v-if="!timelineDlg.hits.length" type="info" variant="tonal" text="未找到匹配的规则变动或归档 TU 记录。" />
+              <v-card v-for="(h, idx) in timelineDlg.hits" :key="idx" variant="tonal" class="mb-2">
+                <v-card-text class="py-2">
+                  <div class="d-flex align-center ga-2 mb-1">
+                    <v-chip size="x-small" :color="h.kind === 'diff' ? 'primary' : 'secondary'">{{ h.version }}</v-chip>
+                    <span class="font-weight-medium">{{ h.title }}</span>
+                    <v-spacer />
+                    <a v-if="h.pdf_url" :href="h.pdf_url" target="_blank" rel="noopener noreferrer" class="text-caption">官方 TU PDF</a>
+                  </div>
+                  <div v-if="h.old" class="text-caption text-medium-emphasis">旧：{{ h.old }}</div>
+                  <div v-if="h.new" class="text-caption">新：{{ h.new }}</div>
+                  <div v-if="h.excerpt" class="text-caption">{{ h.excerpt }}</div>
+                </v-card-text>
+              </v-card>
+            </template>
+
+            <template v-else>
+              <div class="text-subtitle-2 mb-2">版本演变时间线（{{ timelineDlg.timeline.length }} 条）</div>
+              <v-alert v-if="!timelineDlg.timeline.length" type="info" variant="tonal" text="暂无历史记录，可点击外层卡片上的「回溯往期 TU」一键补齐本赛季全部官方 Team Update。" />
+              <v-card v-for="(item, idx) in timelineDlg.timeline" :key="idx" variant="outlined" class="mb-2">
+                <v-card-text class="py-2">
+                  <div class="d-flex flex-wrap align-center ga-2 mb-1">
+                    <v-chip size="small" :color="item.kind === 'diff' ? 'primary' : 'secondary'" variant="tonal">
+                      {{ item.kind === 'diff' ? `${item.from_version} → ${item.version}` : `${item.version} 归档 TU` }}
+                    </v-chip>
+                    <template v-if="item.kind === 'diff'">
+                      <v-chip size="x-small" color="success" variant="tonal">+{{ item.counts?.added || 0 }}</v-chip>
+                      <v-chip size="x-small" color="info" variant="tonal">~{{ item.counts?.modified || 0 }}</v-chip>
+                      <v-chip size="x-small" color="error" variant="tonal">-{{ item.counts?.removed || 0 }}</v-chip>
+                    </template>
+                    <v-chip v-else-if="item.from_combined" size="x-small" variant="outlined">Combined 切分</v-chip>
+                    <v-spacer />
+                    <v-btn v-if="item.kind === 'diff'" size="x-small" variant="tonal" @click="openRuleDiff(timelineDlg.source, item.diff_filename)">查看完整差异</v-btn>
+                    <template v-else>
+                      <v-btn size="x-small" variant="tonal" color="primary" :loading="timelineDlg.analyzingVer === item.version" @click="analyzeTu(item.version)">{{ item.has_ai_summary ? '重新 AI 分析' : 'AI 分析' }}</v-btn>
+                      <v-btn v-if="item.pdf_url" size="x-small" variant="text" :href="item.pdf_url" target="_blank" rel="noopener noreferrer">PDF</v-btn>
+                    </template>
+                  </div>
+                  <div v-if="item.rule_ids?.length" class="text-caption text-medium-emphasis mb-1">涉及规则：{{ item.rule_ids.join(', ') }}</div>
+                  <pre v-if="item.ai_summary" class="preview-pre mt-1">{{ item.ai_summary }}</pre>
+                  <div v-else-if="item.excerpt" class="text-caption text-medium-emphasis">{{ item.excerpt }}</div>
+                </v-card-text>
+              </v-card>
+            </template>
+          </v-card-text>
+          <v-card-actions><v-spacer /><v-btn variant="text" @click="timelineDlg.open = false">关闭</v-btn></v-card-actions>
+        </v-card>
+      </v-dialog>
+
       <v-dialog v-model="ruleDiff.open" max-width="860">
-        <v-card :title="`最近一次规则差异 · ${ruleDiff.title}`">
+        <v-card :title="`规则差异报告 · ${ruleDiff.title}`">
           <v-card-text>
             <v-progress-linear v-if="ruleDiff.loading" indeterminate color="primary" class="mb-3" />
             <v-alert v-else-if="!ruleDiff.found" type="info" variant="tonal" :text="ruleDiff.message || '还没有可查看的规则差异报告'" />
@@ -439,7 +680,7 @@ onBeforeUnmount(() => offContext());
                 <div :style="{ background: previewColor }" class="pa-3 text-white">
                   <div class="font-weight-bold">{{ preview.card.header?.title?.content }}</div>
                   <div v-if="preview.card.header?.subtitle?.content" class="text-caption mt-1">{{ preview.card.header.subtitle.content }}</div>
-                  <div v-if="preview.card.header?.text_tag_list?.length" class="mt-2">
+                  <div v-if="preview.card.header?.text_tag_list?.length" class="d-flex flex-wrap ga-1 mt-2">
                     <v-chip v-for="tag in preview.card.header.text_tag_list" :key="tag.text?.content" size="x-small" variant="flat" color="white" class="text-primary">{{ tag.text?.content }}</v-chip>
                   </div>
                 </div>
@@ -448,7 +689,7 @@ onBeforeUnmount(() => offContext());
                     <div v-if="el.tag === 'img'" class="text-caption text-medium-emphasis mb-2">🖼 封面图（img_key: {{ el.img_key }}）</div>
                     <div v-else-if="el.tag === 'markdown'" class="preview-markdown mb-3">{{ el.content }}</div>
                     <div v-else-if="el.tag === 'column_set'" class="d-flex flex-wrap ga-2 mb-2">
-                      <v-btn v-for="(btn, bidx) in buttonColumns(el)" :key="bidx" size="small" color="primary" variant="flat" :href="btn.behaviors?.[0]?.default_url" target="_blank" rel="noopener noreferrer">{{ btn.text?.content }}</v-btn>
+                      <v-btn v-for="(btn, bidx) in buttonColumns(el)" :key="bidx" size="small" :color="btn.type === 'primary' ? 'primary' : 'secondary'" :variant="btn.type === 'primary' ? 'flat' : 'tonal'" :href="btn.behaviors?.[0]?.default_url" target="_blank" rel="noopener noreferrer">{{ btn.text?.content }}</v-btn>
                     </div>
                   </template>
                 </div>

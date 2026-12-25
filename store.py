@@ -1,14 +1,79 @@
-"""Async SQLite storage for subscriptions, dedup items, and delivery circuit breakers."""
+"""Async SQLite storage for subscriptions, dedup items, quiet queue, and delivery breakers."""
 
 from __future__ import annotations
 
-import time
 import json
-from dataclasses import dataclass
+import re
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import aiosqlite
+
+from .fetchers import parse_github_repo
+
+SUPPORTED_SOURCE_TYPES: tuple[str, ...] = (
+    "ftc_rules",
+    "frc_rules",
+    "rss",
+    "webpage",
+    "github_releases",
+    "json_feed",
+)
+
+
+def normalize_keywords(raw: Any) -> list[str]:
+    """Normalize a list or comma/newline-delimited string into deduplicated keywords."""
+    if raw is None:
+        return []
+    tokens: list[str] = []
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return []
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, list):
+                    tokens = [str(item) for item in parsed]
+                else:
+                    tokens = re.split(r"[\r\n,，;；]+", stripped)
+            except ValueError:
+                tokens = re.split(r"[\r\n,，;；]+", stripped)
+        else:
+            tokens = re.split(r"[\r\n,，;；]+", stripped)
+    elif isinstance(raw, (list, tuple, set)):
+        tokens = [str(item) for item in raw]
+    else:
+        tokens = [str(raw)]
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        kw = token.strip()
+        if not kw:
+            continue
+        low = kw.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        cleaned.append(kw[:80])
+    return cleaned[:50]
+
+
+def normalize_poll_interval(raw: Any) -> int | None:
+    """Normalize optional per-subscription poll interval in minutes (None = inherit global)."""
+    if raw in (None, "", 0, "0"):
+        return None
+    if isinstance(raw, bool):
+        raise ValueError("独立轮询间隔必须是整数分钟。")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("独立轮询间隔必须是整数分钟。") from exc
+    if val < 5 or val > 1440:
+        raise ValueError("独立轮询间隔必须在 5 至 1440 分钟之间。")
+    return val
 
 
 @dataclass(slots=True)
@@ -27,6 +92,9 @@ class Subscription:
     last_error: str
     created_at: float
     updated_at: float
+    include_keywords: list[str] = field(default_factory=list)
+    exclude_keywords: list[str] = field(default_factory=list)
+    poll_interval_minutes: int | None = None
 
 
 @dataclass(slots=True)
@@ -67,10 +135,14 @@ def normalize_source_key(
 ) -> str:
     """Build a stable canonical source key for deduplication and caching."""
     stype = (source_type or "").strip().lower()
-    if stype == "ftc_gm":
-        return "ftc_gm"
     if stype in ("ftc_rules", "frc_rules"):
         return stype
+    if stype == "github_releases":
+        try:
+            owner, repo = parse_github_repo(url)
+            return f"github_releases:{owner.lower()}/{repo.lower()}"
+        except ValueError:
+            pass
     norm_url = (url or "").strip().rstrip("/")
     if stype == "webpage" and css_selector.strip():
         return f"webpage:{norm_url}#sel:{css_selector.strip()}"
@@ -85,7 +157,7 @@ class WatcherStore:
         self._conn: aiosqlite.Connection | None = None
 
     async def initialize(self) -> None:
-        """Open SQLite DB, enable WAL/FKs, and ensure schema exists."""
+        """Open SQLite DB, enable WAL/FKs, ensure schema exists, and run migrations."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = await aiosqlite.connect(str(self.db_path))
         conn.row_factory = aiosqlite.Row
@@ -108,6 +180,9 @@ class WatcherStore:
                 last_error TEXT NOT NULL DEFAULT '',
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
+                include_keywords TEXT NOT NULL DEFAULT '[]',
+                exclude_keywords TEXT NOT NULL DEFAULT '[]',
+                poll_interval_minutes INTEGER,
                 UNIQUE(umo, source_key)
             );
 
@@ -165,8 +240,31 @@ class WatcherStore:
                 items_json TEXT NOT NULL DEFAULT '[]',
                 updated_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS quiet_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sub_id INTEGER NOT NULL,
+                source_key TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                queued_at REAL NOT NULL,
+                UNIQUE(sub_id, item_id),
+                FOREIGN KEY (sub_id) REFERENCES subscriptions(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_quiet_queue_sub_id
+                ON quiet_queue(sub_id);
             """
         )
+        # Backward-compatible migration for pre-v3.0.0 SQLite databases.
+        cur = await conn.execute("PRAGMA table_info(subscriptions)")
+        existing_cols = {str(r["name"]) for r in await cur.fetchall()}
+        if "include_keywords" not in existing_cols:
+            await conn.execute("ALTER TABLE subscriptions ADD COLUMN include_keywords TEXT NOT NULL DEFAULT '[]'")
+        if "exclude_keywords" not in existing_cols:
+            await conn.execute("ALTER TABLE subscriptions ADD COLUMN exclude_keywords TEXT NOT NULL DEFAULT '[]'")
+        if "poll_interval_minutes" not in existing_cols:
+            await conn.execute("ALTER TABLE subscriptions ADD COLUMN poll_interval_minutes INTEGER")
         await conn.commit()
         self._conn = conn
 
@@ -184,6 +282,11 @@ class WatcherStore:
 
     @staticmethod
     def _row_to_sub(row: aiosqlite.Row) -> Subscription:
+        keys = set(row.keys())
+        inc = normalize_keywords(row["include_keywords"]) if "include_keywords" in keys else []
+        exc = normalize_keywords(row["exclude_keywords"]) if "exclude_keywords" in keys else []
+        raw_interval = row["poll_interval_minutes"] if "poll_interval_minutes" in keys else None
+        interval = int(raw_interval) if raw_interval not in (None, "") else None
         return Subscription(
             id=int(row["id"]),
             umo=str(row["umo"]),
@@ -199,6 +302,9 @@ class WatcherStore:
             last_error=str(row["last_error"] or ""),
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
+            include_keywords=inc,
+            exclude_keywords=exc,
+            poll_interval_minutes=interval,
         )
 
     async def upsert_subscription(
@@ -212,6 +318,9 @@ class WatcherStore:
         summary_enabled: bool = True,
         enabled: bool = True,
         preserve_existing: bool = False,
+        include_keywords: Any = None,
+        exclude_keywords: Any = None,
+        poll_interval_minutes: Any = None,
     ) -> tuple[Subscription, bool]:
         """Insert or update a subscription. Returns ``(subscription, created)``."""
         conn = self._require_conn()
@@ -221,6 +330,9 @@ class WatcherStore:
         clean_sel = css_selector.strip()
         source_key = normalize_source_key(stype, clean_url, clean_sel)
         clean_name = name.strip() or source_key
+        inc_json = json.dumps(normalize_keywords(include_keywords), ensure_ascii=False)
+        exc_json = json.dumps(normalize_keywords(exclude_keywords), ensure_ascii=False)
+        interval = normalize_poll_interval(poll_interval_minutes)
 
         cur = await conn.execute(
             "SELECT * FROM subscriptions WHERE umo = ? AND source_key = ?",
@@ -233,7 +345,8 @@ class WatcherStore:
                     """
                     UPDATE subscriptions
                     SET source_type = ?, url = ?, name = ?, css_selector = ?,
-                        summary_enabled = ?, enabled = ?, updated_at = ?
+                        summary_enabled = ?, enabled = ?, include_keywords = ?,
+                        exclude_keywords = ?, poll_interval_minutes = ?, updated_at = ?
                     WHERE id = ?
                     """,
                     (
@@ -243,6 +356,9 @@ class WatcherStore:
                         clean_sel,
                         int(bool(summary_enabled)),
                         int(bool(enabled)),
+                        inc_json,
+                        exc_json,
+                        interval,
                         now,
                         int(existing["id"]),
                     ),
@@ -260,8 +376,10 @@ class WatcherStore:
             """
             INSERT INTO subscriptions (
                 umo, source_key, source_type, url, name, css_selector,
-                summary_enabled, enabled, baseline_seeded, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                summary_enabled, enabled, baseline_seeded,
+                include_keywords, exclude_keywords, poll_interval_minutes,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 umo,
@@ -273,6 +391,9 @@ class WatcherStore:
                 int(bool(summary_enabled)),
                 int(bool(enabled)),
                 1 if stype in ("ftc_rules", "frc_rules") else 0,
+                inc_json,
+                exc_json,
+                interval,
                 now,
                 now,
             ),
@@ -359,6 +480,9 @@ class WatcherStore:
         css_selector: str = "",
         summary_enabled: bool = True,
         enabled: bool = True,
+        include_keywords: Any = None,
+        exclude_keywords: Any = None,
+        poll_interval_minutes: Any = None,
     ) -> Subscription | None:
         """Update an existing subscription, keeping its id/umo and delivery progress."""
         conn = self._require_conn()
@@ -371,6 +495,19 @@ class WatcherStore:
         clean_sel = css_selector.strip()
         source_key = normalize_source_key(stype, clean_url, clean_sel)
         clean_name = name.strip() or source_key
+        inc_json = json.dumps(
+            normalize_keywords(existing.include_keywords if include_keywords is None else include_keywords),
+            ensure_ascii=False,
+        )
+        exc_json = json.dumps(
+            normalize_keywords(existing.exclude_keywords if exclude_keywords is None else exclude_keywords),
+            ensure_ascii=False,
+        )
+        interval = (
+            existing.poll_interval_minutes
+            if poll_interval_minutes is None
+            else normalize_poll_interval(poll_interval_minutes)
+        )
         baseline_seeded = (
             True
             if stype in ("ftc_rules", "frc_rules")
@@ -381,17 +518,19 @@ class WatcherStore:
                 """
                 UPDATE subscriptions
                 SET source_key = ?, source_type = ?, url = ?, name = ?, css_selector = ?,
-                    baseline_seeded = ?, summary_enabled = ?, enabled = ?, updated_at = ?
+                    baseline_seeded = ?, summary_enabled = ?, enabled = ?,
+                    include_keywords = ?, exclude_keywords = ?, poll_interval_minutes = ?,
+                    updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     source_key, stype, clean_url, clean_name, clean_sel,
-                    int(bool(baseline_seeded)), int(bool(summary_enabled)), int(bool(enabled)), now, int(sub_id),
+                    int(bool(baseline_seeded)), int(bool(summary_enabled)), int(bool(enabled)),
+                    inc_json, exc_json, interval, now, int(sub_id),
                 ),
             )
             await conn.commit()
         except Exception:
-            # UNIQUE(umo, source_key) conflict: leave existing row untouched.
             await conn.rollback()
             raise
         return await self.get_subscription(sub_id)
@@ -452,6 +591,81 @@ class WatcherStore:
             return []
         return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
 
+    # ---- Quiet-hours queue ----
+
+    async def enqueue_quiet_item(
+        self,
+        sub_id: int,
+        source_key: str,
+        item_id: str,
+        payload: dict[str, Any],
+    ) -> bool:
+        """Queue one item for post-quiet-hours digest delivery (idempotent)."""
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            INSERT OR IGNORE INTO quiet_queue (sub_id, source_key, item_id, payload_json, queued_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (int(sub_id), source_key, item_id, json.dumps(payload, ensure_ascii=False), time.time()),
+        )
+        await conn.commit()
+        return (cur.rowcount or 0) > 0
+
+    async def is_quiet_queued(self, sub_id: int, item_id: str) -> bool:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "SELECT 1 FROM quiet_queue WHERE sub_id = ? AND item_id = ?",
+            (int(sub_id), item_id),
+        )
+        return (await cur.fetchone()) is not None
+
+    async def list_quiet_queue(self, sub_id: int | None = None) -> list[dict[str, Any]]:
+        conn = self._require_conn()
+        if sub_id is None:
+            cur = await conn.execute("SELECT * FROM quiet_queue ORDER BY queued_at ASC, id ASC")
+        else:
+            cur = await conn.execute(
+                "SELECT * FROM quiet_queue WHERE sub_id = ? ORDER BY queued_at ASC, id ASC",
+                (int(sub_id),),
+            )
+        rows = await cur.fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                payload = json.loads(str(row["payload_json"] or "{}"))
+            except ValueError:
+                payload = {}
+            result.append({
+                "id": int(row["id"]),
+                "sub_id": int(row["sub_id"]),
+                "source_key": str(row["source_key"]),
+                "item_id": str(row["item_id"]),
+                "payload": payload if isinstance(payload, dict) else {},
+                "queued_at": float(row["queued_at"]),
+            })
+        return result
+
+    async def delete_quiet_items(self, sub_id: int, item_ids: list[str]) -> int:
+        if not item_ids:
+            return 0
+        conn = self._require_conn()
+        placeholders = ",".join("?" for _ in item_ids)
+        cur = await conn.execute(
+            f"DELETE FROM quiet_queue WHERE sub_id = ? AND item_id IN ({placeholders})",
+            [int(sub_id), *item_ids],
+        )
+        await conn.commit()
+        return cur.rowcount or 0
+
+    async def count_quiet_queue(self) -> int:
+        conn = self._require_conn()
+        cur = await conn.execute("SELECT COUNT(*) AS cnt FROM quiet_queue")
+        row = await cur.fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    # ---- History & delivery state ----
+
     async def list_delivery_states(self) -> list[dict[str, Any]]:
         """Return all per-target circuit breaker rows for the management console."""
         conn = self._require_conn()
@@ -501,17 +715,17 @@ class WatcherStore:
         )
         await conn.commit()
 
-    async def update_sub_checked(self, sub_id: int, error: str = "") -> None:
+    async def update_sub_checked(self, sub_id: int, error: str = "", *, now: float | None = None) -> None:
         """Record latest poll timestamp and optional error for a subscription."""
         conn = self._require_conn()
-        now = time.time()
+        ts = time.time() if now is None else float(now)
         await conn.execute(
             """
             UPDATE subscriptions
             SET last_checked_at = ?, last_error = ?, updated_at = ?
             WHERE id = ?
             """,
-            (now, error[:500], now, sub_id),
+            (ts, error[:500], ts, sub_id),
         )
         await conn.commit()
 
@@ -576,14 +790,14 @@ class WatcherStore:
         content_hash: str = "",
         excerpt: str = "",
     ) -> bool:
-        """Insert item into ``seen_items`` if absent. Returns ``True`` if newly inserted."""
+        """Record an item in ``seen_items``. Returns ``True`` if newly inserted."""
         conn = self._require_conn()
         now = time.time()
         cur = await conn.execute(
             """
             INSERT OR IGNORE INTO seen_items (
-                source_key, item_id, title, url, version,
-                published_at, content_hash, excerpt, seen_at
+                source_key, item_id, title, url, version, published_at,
+                content_hash, excerpt, seen_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
@@ -594,7 +808,7 @@ class WatcherStore:
                 version[:100],
                 published_at[:100],
                 content_hash[:128],
-                excerpt[:2000],
+                excerpt[:1000],
                 now,
             ),
         )
@@ -602,7 +816,6 @@ class WatcherStore:
         return (cur.rowcount or 0) > 0
 
     async def is_item_seen_by_hash(self, source_key: str, content_hash: str) -> bool:
-        """Check whether an identical content hash was already recorded for a source."""
         if not content_hash:
             return False
         conn = self._require_conn()
@@ -613,42 +826,34 @@ class WatcherStore:
         return (await cur.fetchone()) is not None
 
     async def is_delivered_to_sub(self, sub_id: int, item_id: str) -> bool:
-        """Check whether ``item_id`` was already seeded or delivered to ``sub_id``."""
         conn = self._require_conn()
         cur = await conn.execute(
-            "SELECT 1 FROM sub_delivered WHERE sub_id = ? AND item_id = ? LIMIT 1",
+            "SELECT 1 FROM sub_delivered WHERE sub_id = ? AND item_id = ?",
             (sub_id, item_id),
         )
         return (await cur.fetchone()) is not None
 
     async def mark_delivered(self, sub_id: int, item_id: str) -> None:
-        """Record that ``item_id`` has been delivered (or baseline-seeded) to ``sub_id``."""
         conn = self._require_conn()
-        now = time.time()
         await conn.execute(
             """
             INSERT OR IGNORE INTO sub_delivered (sub_id, item_id, delivered_at)
             VALUES (?, ?, ?)
             """,
-            (sub_id, item_id, now),
+            (sub_id, item_id, time.time()),
         )
         await conn.commit()
 
     async def prune_old_items(self, retention_days: int = 90) -> tuple[int, int]:
-        """Delete ``seen_items`` and ``sub_delivered`` entries older than TTL days."""
+        """Remove dedup rows older than ``retention_days``."""
         conn = self._require_conn()
-        days = max(1, int(retention_days))
-        cutoff = time.time() - days * 86400
+        cutoff = time.time() - max(1, int(retention_days)) * 86400
         c1 = await conn.execute("DELETE FROM seen_items WHERE seen_at < ?", (cutoff,))
-        c2 = await conn.execute(
-            "DELETE FROM sub_delivered WHERE delivered_at < ?",
-            (cutoff,),
-        )
+        c2 = await conn.execute("DELETE FROM sub_delivered WHERE delivered_at < ?", (cutoff,))
         await conn.commit()
-        return (c1.rowcount or 0, c2.rowcount or 0)
+        return (c1.rowcount or 0), (c2.rowcount or 0)
 
     async def get_delivery_state(self, target_key: str) -> DeliveryState:
-        """Return delivery circuit breaker state for a target UMO."""
         conn = self._require_conn()
         cur = await conn.execute(
             "SELECT * FROM delivery_state WHERE target_key = ?",
@@ -660,7 +865,7 @@ class WatcherStore:
         return DeliveryState(
             target_key=str(row["target_key"]),
             consecutive_failures=int(row["consecutive_failures"]),
-            backoff_until=float(row["backoff_until"] or 0.0),
+            backoff_until=float(row["backoff_until"]),
             tripped=bool(row["tripped"]),
             warning_sent=bool(row["warning_sent"]),
             last_error=str(row["last_error"] or ""),
@@ -669,18 +874,17 @@ class WatcherStore:
         )
 
     async def can_deliver(self, target_key: str, now: float | None = None) -> tuple[bool, str]:
-        """Check whether delivery to ``target_key`` is currently permitted."""
+        """Return ``(allowed, reason)`` checking circuit breaker and backoff."""
         ts = time.time() if now is None else now
         state = await self.get_delivery_state(target_key)
         if state.tripped:
-            return False, f"已熔断（连续失败 {state.consecutive_failures} 次）"
+            return False, f"熔断中（连续失败 {state.consecutive_failures} 次）"
         if state.backoff_until > ts:
-            remaining = int(state.backoff_until - ts)
-            return False, f"退避冷却中（剩余 {remaining}s）"
+            wait_min = max(1, int((state.backoff_until - ts) / 60) + 1)
+            return False, f"退避冷却中（约 {wait_min} 分钟后重试）"
         return True, ""
 
     async def record_delivery_success(self, target_key: str, now: float | None = None) -> None:
-        """Clear failure counters and backoff after a successful send."""
         conn = self._require_conn()
         ts = time.time() if now is None else now
         await conn.execute(
@@ -708,8 +912,6 @@ class WatcherStore:
         error: str,
         *,
         max_failures: int = 5,
-        base_backoff_seconds: int = 300,
-        max_backoff_seconds: int = 21600,
         now: float | None = None,
     ) -> FailureOutcome:
         """Increment failure count, apply exponential backoff, and trip circuit breaker."""
@@ -717,11 +919,12 @@ class WatcherStore:
         ts = time.time() if now is None else now
         state = await self.get_delivery_state(target_key)
         failures = state.consecutive_failures + 1
-        delay = min(base_backoff_seconds * (2 ** (failures - 1)), max_backoff_seconds)
-        backoff_until = ts + delay
-        tripped = failures >= max(1, int(max_failures))
+        threshold = max(1, int(max_failures))
+        tripped = failures >= threshold
+        backoff_seconds = min(21600, 300 * (2 ** max(0, failures - 1)))
+        backoff_until = ts + backoff_seconds if not tripped else 0.0
         should_warn = tripped and not state.warning_sent
-        warning_sent = True if (tripped and (state.warning_sent or should_warn)) else state.warning_sent
+        warning_sent = state.warning_sent or should_warn
 
         await conn.execute(
             """
@@ -744,7 +947,7 @@ class WatcherStore:
                 backoff_until,
                 int(tripped),
                 int(warning_sent),
-                str(error)[:500],
+                error[:500],
                 ts,
                 ts,
             ),
