@@ -31,12 +31,16 @@ from .cards import (
     build_rule_update_text,
 )
 from .fetchers import (
+    MIN_COVER_HEIGHT,
+    MIN_COVER_WIDTH,
     FeedItem,
     FetchResult,
     SSRFBlockedError,
     UpdateFetcher,
+    is_low_quality_cover_url,
     normalize_github_releases_url,
     parse_http_datetime,
+    probe_image_dimensions,
     resolve_proxy,
     validate_css_selector,
 )
@@ -1299,11 +1303,22 @@ class UpdateWatcherPlugin(Star):
         return lark_api, message_type, session_id
 
     async def _upload_lark_cover(self, lark_api: Any, image_url: str) -> str:
+        if is_low_quality_cover_url(image_url):
+            return ""
         try:
             from lark_oapi.api.im.v1 import CreateImageRequest, CreateImageRequestBody
         except ImportError:
             return ""
         data = await self._get_fetcher().fetch_image_bytes(image_url)
+        dims = probe_image_dimensions(data)
+        if dims is None or dims[0] < MIN_COVER_WIDTH or dims[1] < MIN_COVER_HEIGHT:
+            logger.debug(
+                "[%s] 跳过低分辨率/非栅格封面图 (%s, dims=%s)",
+                PLUGIN_NAME,
+                image_url,
+                dims,
+            )
+            return ""
         buf = io.BytesIO(data)
         buf.name = "cover.jpg"
         req = (
@@ -1364,7 +1379,10 @@ class UpdateWatcherPlugin(Star):
         lark_info = self._lark_target(sub.umo)
         if lark_info is not None:
             cover_key = ""
-            first_img = next((it.image_url for it, _ in rows if it.image_url), "")
+            first_img = next(
+                (it.image_url for it, _ in rows if it.image_url and not is_low_quality_cover_url(it.image_url)),
+                "",
+            )
             if first_img:
                 try:
                     cover_key = await self._upload_lark_cover(lark_info[0], first_img)

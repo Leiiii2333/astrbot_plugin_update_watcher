@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import socket
+import struct
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
@@ -94,6 +95,116 @@ _TRACKING_PARAMS = frozenset({
     "share_source", "share_medium", "share_plat", "share_tag", "timestamp",
 })
 _TRACKING_PREFIXES = ("utm_", "pk_", "mtm_")
+
+MIN_COVER_WIDTH = 320
+MIN_COVER_HEIGHT = 120
+_LOW_QUALITY_COVER_HOSTS: frozenset[str] = frozenset({
+    "avatars.githubusercontent.com",
+    "gravatar.com",
+    "www.gravatar.com",
+    "secure.gravatar.com",
+    "img.shields.io",
+    "shields.io",
+    "badgen.net",
+    "codecov.io",
+})
+_LOW_QUALITY_COVER_PATH_HINTS: tuple[str, ...] = (
+    "/avatar/",
+    "/avatars/",
+    "/favicon",
+    "/emoji/",
+    "/badges/",
+    "badge.svg",
+)
+
+
+def _parse_positive_int(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    text = str(raw).strip().lower().removesuffix("px")
+    if not text.isdigit():
+        return None
+    val = int(text)
+    return val if val > 0 else None
+
+
+def is_low_quality_cover_url(url: str, *, width: Any = None, height: Any = None) -> bool:
+    """Return True for avatars, tiny thumbnails, badges, and vector/icon URLs unsuitable as card covers."""
+    raw = (url or "").strip()
+    if not raw:
+        return True
+    parsed = urlsplit(raw)
+    host = _normalize_host(parsed.hostname or "")
+    path_lower = (parsed.path or "").lower()
+    if host in _LOW_QUALITY_COVER_HOSTS:
+        return True
+    if path_lower.endswith((".svg", ".ico")):
+        return True
+    if any(hint in path_lower for hint in _LOW_QUALITY_COVER_PATH_HINTS):
+        return True
+    w = _parse_positive_int(width)
+    h = _parse_positive_int(height)
+    if (w is not None and w < MIN_COVER_WIDTH) or (h is not None and h < MIN_COVER_HEIGHT):
+        return True
+    return False
+
+
+def probe_image_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Inspect PNG/JPEG/GIF/WebP header bytes and return ``(width, height)`` without external dependencies."""
+    if not data or len(data) < 10:
+        return None
+    # PNG
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        w, h = struct.unpack(">II", data[16:24])
+        return (w, h) if w > 0 and h > 0 else None
+    # GIF
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        w, h = struct.unpack("<HH", data[6:10])
+        return (w, h) if w > 0 and h > 0 else None
+    # WebP
+    if data[:4] == b"RIFF" and len(data) >= 30 and data[8:12] == b"WEBP":
+        chunk = data[12:16]
+        if chunk == b"VP8X":
+            w = int.from_bytes(data[24:27], "little") + 1
+            h = int.from_bytes(data[27:30], "little") + 1
+            return (w, h) if w > 0 and h > 0 else None
+        if chunk == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+            w = struct.unpack("<H", data[26:28])[0] & 0x3FFF
+            h = struct.unpack("<H", data[28:30])[0] & 0x3FFF
+            return (w, h) if w > 0 and h > 0 else None
+        if chunk == b"VP8L" and data[20] == 0x2F:
+            bits = struct.unpack("<I", data[21:25])[0]
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            return (w, h) if w > 0 and h > 0 else None
+        return None
+    # JPEG
+    if data[:2] == b"\xff\xd8":
+        pos = 2
+        total = len(data)
+        while pos + 4 <= total:
+            while pos < total and data[pos] != 0xFF:
+                pos += 1
+            while pos < total and data[pos] == 0xFF:
+                pos += 1
+            if pos >= total:
+                break
+            marker = data[pos]
+            pos += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if pos + 2 > total:
+                break
+            seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+            if seg_len < 2 or pos + seg_len > total:
+                break
+            if (0xC0 <= marker <= 0xCF) and marker not in (0xC4, 0xC8, 0xCC):
+                if seg_len >= 7:
+                    h, w = struct.unpack(">HH", data[pos + 3 : pos + 7])
+                    return (w, h) if w > 0 and h > 0 else None
+                break
+            pos += seg_len
+    return None
 
 
 def clean_tracking_params(url: str) -> str:
@@ -430,24 +541,47 @@ def parse_rss_feed(
                 raw_summary = str(content_list[0].get("value", ""))
         excerpt = _html_to_text(raw_summary, max_chars=max_excerpt_chars)
         image_url = ""
-        for media_key in ("media_content", "media_thumbnail"):
+        # GitHub releases.atom attaches 30x30/60x60 author avatars in media:thumbnail;
+        # skip media_thumbnail for github_releases so avatars are never stretched into covers.
+        media_keys = ("media_content",) if category == "github_releases" else ("media_content", "media_thumbnail")
+        for media_key in media_keys:
             media = entry.get(media_key)
             if isinstance(media, list):
                 for candidate in media:
                     if isinstance(candidate, dict) and candidate.get("url"):
-                        image_url = urljoin(link, str(candidate["url"]).strip())
-                        break
+                        cand_url = urljoin(link, str(candidate["url"]).strip())
+                        if not is_low_quality_cover_url(
+                            cand_url,
+                            width=candidate.get("width"),
+                            height=candidate.get("height"),
+                        ):
+                            image_url = cand_url
+                            break
             if image_url:
                 break
         if not image_url:
             for enc in entry.get("enclosures") or []:
                 if isinstance(enc, dict) and str(enc.get("type") or "").startswith("image/") and enc.get("href"):
-                    image_url = urljoin(link, str(enc["href"]).strip())
-                    break
+                    cand_url = urljoin(link, str(enc["href"]).strip())
+                    if not is_low_quality_cover_url(cand_url):
+                        image_url = cand_url
+                        break
         if not image_url:
-            img_match = re.search(r"<img[^>]+src=[\"']([^\"']+)", raw_summary, re.IGNORECASE)
-            if img_match:
-                image_url = urljoin(link, img_match.group(1))
+            for img_tag in re.finditer(r"<img\b[^>]*>", raw_summary, re.IGNORECASE):
+                tag_str = img_tag.group(0)
+                src_m = re.search(r"""\bsrc=["']([^"']+)["']""", tag_str, re.IGNORECASE)
+                if not src_m:
+                    continue
+                w_m = re.search(r"""\bwidth=["']?(\d+)""", tag_str, re.IGNORECASE)
+                h_m = re.search(r"""\bheight=["']?(\d+)""", tag_str, re.IGNORECASE)
+                cand_url = urljoin(link, src_m.group(1).strip())
+                if not is_low_quality_cover_url(
+                    cand_url,
+                    width=w_m.group(1) if w_m else None,
+                    height=h_m.group(1) if h_m else None,
+                ):
+                    image_url = cand_url
+                    break
         content_hash = _sha256_hex(f"{title}|{link}|{published}|{excerpt[:300]}")
         rows.append((
             stamp if stamp is not None else -1.0,
@@ -527,7 +661,8 @@ def parse_json_feed(
             seen_links.add(link)
 
         raw_image = str(entry.get("image") or entry.get("banner_image") or "").strip()
-        image_url = urljoin(link, raw_image) if raw_image else ""
+        cand_image = urljoin(link, raw_image) if raw_image else ""
+        image_url = "" if is_low_quality_cover_url(cand_image) else cand_image
         content_hash = _sha256_hex(f"{title}|{link}|{published}|{excerpt[:300]}")
         rows.append((
             stamp if stamp is not None else -1.0,
