@@ -12,7 +12,7 @@ import re
 import socket
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
@@ -174,8 +174,8 @@ def parse_http_datetime(raw: str) -> datetime | None:
     if dt is None:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _format_published_utc8(parsed_time: Any) -> tuple[str, float | None]:
@@ -205,7 +205,7 @@ def _format_iso_utc8(raw_date: str) -> tuple[str, float | None]:
             return "", None
         dt = dt_http
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     stamp = dt.timestamp()
     formatted = dt.astimezone(_UTC8).strftime("%Y-%m-%d %H:%M")
     return formatted, stamp
@@ -243,7 +243,7 @@ async def _resolve_host_ips(
             loop.getaddrinfo(host, None, type=socket.SOCK_STREAM),
             timeout=timeout_seconds,
         )
-    except asyncio.TimeoutError as exc:
+    except TimeoutError as exc:
         raise SSRFBlockedError(f"DNS 解析超时，已拒绝访问: {host}") from exc
     except OSError as exc:
         raise SSRFBlockedError(f"DNS 解析失败，已拒绝访问: {host} ({exc})") from exc
@@ -254,8 +254,8 @@ async def _resolve_host_ips(
         sockaddr = info[4]
         if not sockaddr:
             continue
-        raw_ip = sockaddr[0]
-        if isinstance(raw_ip, str) and "%" in raw_ip:
+        raw_ip = str(sockaddr[0])
+        if "%" in raw_ip:
             raw_ip = raw_ip.split("%", 1)[0]
         if raw_ip in seen:
             continue

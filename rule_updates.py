@@ -79,7 +79,7 @@ class RuleVersionMeta:
     tu_pdf_url: str = ""
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "RuleVersionMeta":
+    def from_dict(cls, data: dict[str, Any]) -> RuleVersionMeta:
         defaults = cls(source_key="", version="", manual_url="")
         fields = {k: data.get(k, getattr(defaults, k)) for k in cls.__dataclass_fields__}
         fields["source_key"] = str(fields.get("source_key") or "")
@@ -1101,7 +1101,7 @@ def _render_markdown_table(table_tag: Tag) -> list[str]:
         # Skip nested sub-tables handled separately or flatten their cells safely.
         if tr.find_parent("table") is not table_tag:
             continue
-        cells = [c for c in tr.find_all(["th", "td"], recursive=False)]
+        cells = list(tr.find_all(["th", "td"], recursive=False))
         if not cells:
             continue
         row_vals = [_norm_ws(c.get_text(" ", strip=True)).replace("|", "\\|") for c in cells]
@@ -1312,7 +1312,7 @@ def parse_rule_blocks(normalized_text: str) -> list[RuleBlock]:
                 blocks.append(current)
             rule_id = rule_match.group(1)
             current = {"key": f"rule:{rule_id}", "title": rule_id, "kind": "rule", "lines": [bare]}
-        elif is_heading:
+        elif is_heading and heading_match is not None:
             if current is not None:
                 blocks.append(current)
             number = heading_match.group(1)
@@ -1336,7 +1336,7 @@ def parse_rule_blocks(normalized_text: str) -> list[RuleBlock]:
         seen[key] = count
         if count > 1:
             key = f"{key}#{count}"
-        joined = "\n".join(block["lines"]) if any(l.startswith("|") for l in block["lines"]) else _norm_ws(" ".join(block["lines"]))
+        joined = "\n".join(block["lines"]) if any(ln.startswith("|") for ln in block["lines"]) else _norm_ws(" ".join(block["lines"]))
         result.append(RuleBlock(key=key, title=block["title"], kind=block["kind"], text=joined))
     return result
 
@@ -1538,7 +1538,8 @@ def deterministic_rule_summary(
     for cat, items in grouped.items():
         lines.append(f"**{cat}**")
         for change in items:
-            label = {"added": "新增", "modified": "修改", "removed": "删除"}.get(change.get("change"), change.get("change"))
+            change_kind = str(change.get("change") or "")
+            label = {"added": "新增", "modified": "修改", "removed": "删除"}.get(change_kind, change_kind)
             title = change.get("title") or change.get("key") or "条款"
             if change.get("change") == "modified" and change.get("old") and change.get("new"):
                 old_seg, new_seg = _focused_diff_pair(change["old"], change["new"], 140)

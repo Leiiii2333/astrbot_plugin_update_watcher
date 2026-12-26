@@ -20,13 +20,11 @@ import socket
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 import types
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 PLUGIN_DIR = Path(__file__).resolve().parents[4]
@@ -177,8 +175,10 @@ async def _run_server(args: argparse.Namespace) -> None:
     from astrbot.core.star.star_handler import star_handlers_registry  # noqa: E402
     from data.plugins.astrbot_plugin_update_watcher import (  # noqa: E402
         fetchers,
-        main as plugin_mod,
         rule_updates,
+    )
+    from data.plugins.astrbot_plugin_update_watcher import (
+        main as plugin_mod,
     )
 
     run_dir = _run_dir(args.run_id)
@@ -523,7 +523,7 @@ async def _run_server(args: argparse.Namespace) -> None:
                 body = await req.json()
             except Exception:
                 body = {}
-        query = {k: v for k, v in req.query.items()}
+        query = dict(req.query.items())
         orig_req = plugin_mod.request
         plugin_mod.request = _AdapterReq(body, query)
         try:
@@ -734,7 +734,7 @@ def cmd_im(args: argparse.Namespace) -> int:
     info = _load_instance(args.run_id)
     cmd_text = " ".join(args.command).strip()
     if not cmd_text:
-        raise SystemExit("Provide a command after --, e.g. -- \"/watch_status\"")
+        raise SystemExit('Provide a command after --, e.g. -- "/watch_status"')
     status, data = _http_json(
         "POST",
         f"{info['url']}/__verify/im",

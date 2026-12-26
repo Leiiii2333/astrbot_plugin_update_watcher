@@ -10,6 +10,7 @@ import re
 import shlex
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -48,6 +49,7 @@ from .rule_updates import (
     FTC_RULES_KEY,
     RULE_SOURCE_KEYS,
     RULE_SOURCE_SPECS,
+    ManualDiscovery,
     RuleSourceSpec,
     RuleVersionMeta,
     RuleVersionStore,
@@ -253,7 +255,7 @@ class UpdateWatcherPlugin(Star):
         *,
         data_dir: Path | None = None,
         fetcher: UpdateFetcher | None = None,
-        now_fn: Any = None,
+        now_fn: Callable[[], float] | None = None,
     ) -> None:
         super().__init__(context)
         # Keep AstrBotConfig reference intact so Dashboard hot-reloads take effect live.
@@ -264,7 +266,7 @@ class UpdateWatcherPlugin(Star):
         self._rule_store = RuleVersionStore(self._plugin_data_dir / "rule_versions")
         self._injected_fetcher = fetcher
         self._fetcher: UpdateFetcher | None = fetcher
-        self._now_fn = now_fn if callable(now_fn) else time.time
+        self._now_fn: Callable[[], float] = now_fn if now_fn is not None else time.time
         self._poll_task: asyncio.Task[None] | None = None
         self._poll_lock = asyncio.Lock()
         self._backfill_lock = asyncio.Lock()
@@ -609,8 +611,8 @@ class UpdateWatcherPlugin(Star):
             and current_meta.manual_url == target_url
             and current_meta.effective_format() == expected_format
         )
-        etag = current_meta.etag if same_target else ""
-        lm = current_meta.last_modified if same_target else ""
+        etag = current_meta.etag if (same_target and current_meta is not None) else ""
+        lm = current_meta.last_modified if (same_target and current_meta is not None) else ""
         resp = await fetcher._request_get(target_url, etag=etag, last_modified=lm, max_bytes=12 * 1024 * 1024)
         if resp.status_code == 304:
             return {
@@ -671,6 +673,13 @@ class UpdateWatcherPlugin(Star):
             "meta": meta,
         }
 
+    async def _discover_rule_manual(self, spec: RuleSourceSpec) -> ManualDiscovery:
+        """Single source of truth for fetching a rule landing page and parsing ManualDiscovery."""
+        fetcher = self._get_fetcher()
+        page_resp = await fetcher._request_get(spec.page_url, max_bytes=4 * 1024 * 1024)
+        page_resp.raise_for_status()
+        return await asyncio.to_thread(discover_manual_details, spec, page_resp.text)
+
     async def _fetch_rule_candidate(
         self,
         spec: RuleSourceSpec,
@@ -678,10 +687,7 @@ class UpdateWatcherPlugin(Star):
         *,
         use_conditional: bool,
     ) -> dict[str, Any]:
-        fetcher = self._get_fetcher()
-        page_resp = await fetcher._request_get(spec.page_url, max_bytes=4 * 1024 * 1024)
-        page_resp.raise_for_status()
-        discovery = await asyncio.to_thread(discover_manual_details, spec, page_resp.text)
+        discovery = await self._discover_rule_manual(spec)
 
         if spec.key == FTC_RULES_KEY:
             target_url = discovery.html_url or discovery.pdf_url
@@ -726,8 +732,9 @@ class UpdateWatcherPlugin(Star):
         """Follow the core-selected chat model for this target; fixed config is fallback."""
         mode = str(self.config.get("summary_model_mode", "auto") or "auto").strip().lower()
         if mode != "fixed":
-            getter = getattr(self.context, "get_current_chat_provider_id", None)
-            if callable(getter):
+            ctx_any: Any = self.context
+            getter: Callable[..., Awaitable[Any]] | None = getattr(ctx_any, "get_current_chat_provider_id", None)
+            if getter is not None and callable(getter):
                 try:
                     pid = await getter(umo or None)
                     if pid:
@@ -741,10 +748,10 @@ class UpdateWatcherPlugin(Star):
                         logger.debug("[%s] 无法按目标解析当前对话模型：%s", PLUGIN_NAME, exc)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("[%s] 无法按目标解析当前对话模型：%s", PLUGIN_NAME, exc)
-            using = getattr(self.context, "get_using_provider_async", None)
-            if callable(using):
+            using: Callable[..., Awaitable[Any]] | None = getattr(ctx_any, "get_using_provider_async", None)
+            if using is not None and callable(using):
                 try:
-                    prov = await using(umo or None)
+                    prov: Any = await using(umo or None)
                     meta_obj = prov.meta() if callable(getattr(prov, "meta", None)) else None
                     pid = getattr(meta_obj, "id", "") if meta_obj is not None else ""
                     if pid:
@@ -1043,9 +1050,7 @@ class UpdateWatcherPlugin(Star):
                     "archived": 0, "skipped": 0, "analyzed": 0, "failed": 0, "used_combined": False, "errors": [],
                 }
                 try:
-                    page_resp = await fetcher._request_get(spec.page_url, max_bytes=4 * 1024 * 1024)
-                    page_resp.raise_for_status()
-                    discovery = await asyncio.to_thread(discover_manual_details, spec, page_resp.text)
+                    discovery = await self._discover_rule_manual(spec)
                 except Exception as exc:  # noqa: BLE001
                     err = f"{spec.key}: {type(exc).__name__}: {exc}"
                     src_res["errors"].append(err)
@@ -2531,9 +2536,7 @@ class UpdateWatcherPlugin(Star):
                 if not tu_text:
                     if not resolved_tu_url and hasattr(self._get_fetcher(), "_request_get"):
                         try:
-                            page_resp = await self._get_fetcher()._request_get(spec.page_url, max_bytes=4 * 1024 * 1024)
-                            page_resp.raise_for_status()
-                            disc = await asyncio.to_thread(discover_manual_details, spec, page_resp.text)
+                            disc = await self._discover_rule_manual(spec)
                             resolved_tu_url = disc.tu_pdf_url or resolved_tu_url
                         except Exception as exc:  # noqa: BLE001
                             logger.debug("[%s] 测试推送探测 %s 当期 TU 链接失败：%s", PLUGIN_NAME, spec.key, exc)
@@ -2698,7 +2701,7 @@ class UpdateWatcherPlugin(Star):
         if rule_key:
             spec = RULE_SOURCE_SPECS[rule_key]
             try:
-                discovery = await discover_manual_details(self._get_fetcher(), spec)
+                discovery = await self._discover_rule_manual(spec)
                 if spec.key == FRC_RULES_KEY:
                     prefer_html = await self._probe_frc_prefer_html(discovery.html_url, discovery.pdf_url)
                     chosen = "HTML（新鲜度匹配）" if prefer_html else "PDF（HTML 缺失或滞后自动回退）"

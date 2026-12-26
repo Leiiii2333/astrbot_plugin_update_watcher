@@ -12,7 +12,9 @@ import sys
 import time
 import types
 import unittest
+from datetime import UTC
 from pathlib import Path
+from typing import Any
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 
@@ -20,9 +22,9 @@ PLUGIN_DIR = Path(__file__).resolve().parents[1]
 def _install_astrbot_stubs() -> None:
     if "astrbot" in sys.modules:
         return
-    astrbot = types.ModuleType("astrbot")
+    astrbot: Any = types.ModuleType("astrbot")
     astrbot.__path__ = []
-    api = types.ModuleType("astrbot.api")
+    api: Any = types.ModuleType("astrbot.api")
     api.__path__ = []
     api.AstrBotConfig = dict
     api.logger = logging.getLogger("astrbot.test")
@@ -36,8 +38,8 @@ def _install_astrbot_stubs() -> None:
         @staticmethod
         def _mark(kind, *args, **kwargs):
             def decorator(func):
-                setattr(func, "__astrbot_filter__", kind)
-                setattr(func, "__astrbot_filter_args__", (args, kwargs))
+                func.__astrbot_filter__ = kind
+                func.__astrbot_filter_args__ = args, kwargs
                 return func
             return decorator
 
@@ -53,7 +55,7 @@ def _install_astrbot_stubs() -> None:
         def command(cls, *args, **kwargs):
             return cls._mark("command", *args, **kwargs)
 
-    event_mod = types.ModuleType("astrbot.api.event")
+    event_mod: Any = types.ModuleType("astrbot.api.event")
     event_mod.__path__ = []
     event_mod.AstrMessageEvent = type("AstrMessageEvent", (), {})
     event_mod.filter = _Filter()
@@ -63,7 +65,7 @@ def _install_astrbot_stubs() -> None:
         def __init__(self, context, config=None):
             self.context = context
 
-    star = types.ModuleType("astrbot.api.star")
+    star: Any = types.ModuleType("astrbot.api.star")
     star.__path__ = []
     star.Context = type("Context", (), {})
     star.Star = _Star
@@ -82,21 +84,21 @@ def _install_astrbot_stubs() -> None:
 
     class _RequestStub:
         username = "tester"
-        payload: dict = {}
-        query: dict = {}
+        payload: dict[str, Any] = {}
+        query: dict[str, Any] = {}
 
         async def json(self, default=None):
             return self.payload
 
-    web = types.ModuleType("astrbot.api.web")
+    web: Any = types.ModuleType("astrbot.api.web")
     web.__path__ = []
     web.json_response = json_response
     web.error_response = error_response
     web.request = _RequestStub()
 
-    core = types.ModuleType("astrbot.core")
+    core: Any = types.ModuleType("astrbot.core")
     core.__path__ = []
-    msg_mod = types.ModuleType("astrbot.core.message")
+    msg_mod: Any = types.ModuleType("astrbot.core.message")
     msg_mod.__path__ = []
 
     class _MessageChain:
@@ -108,11 +110,11 @@ def _install_astrbot_stubs() -> None:
             self.text = text
             return self
 
-    result_mod = types.ModuleType("astrbot.core.message.message_event_result")
+    result_mod: Any = types.ModuleType("astrbot.core.message.message_event_result")
     result_mod.MessageChain = _MessageChain
-    utils = types.ModuleType("astrbot.core.utils")
+    utils: Any = types.ModuleType("astrbot.core.utils")
     utils.__path__ = []
-    path_mod = types.ModuleType("astrbot.core.utils.astrbot_path")
+    path_mod: Any = types.ModuleType("astrbot.core.utils.astrbot_path")
     path_mod.get_astrbot_data_path = lambda: str(PLUGIN_DIR)
 
     astrbot.api = api
@@ -142,6 +144,7 @@ def _load_plugin():
     package.__path__ = [str(PLUGIN_DIR)]
     sys.modules[PACKAGE_NAME] = package
     spec = importlib.util.spec_from_file_location(name, PLUGIN_DIR / "main.py")
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     spec.loader.exec_module(module)
@@ -149,6 +152,7 @@ def _load_plugin():
 
 
 plugin_module = _load_plugin()
+
 from data.plugins.astrbot_plugin_update_watcher import cards, fetchers, rule_updates, summarizer  # noqa: E402
 from data.plugins.astrbot_plugin_update_watcher.fetchers import FeedItem, FetchResult  # noqa: E402
 
@@ -193,9 +197,9 @@ class FakeContext:
         self.sent = []
         self.send_ok = True
         self.llm_calls = []
-        self.current_model_calls = []
-        self.current_model_error = None
-        self.using_provider = None
+        self.current_model_calls: list[Any] = []
+        self.current_model_error: Exception | None = None
+        self.using_provider: Any = None
         self.llm_response = "- AI 摘要：规则更新"
 
     async def send_message(self, umo, chain):
@@ -246,6 +250,11 @@ async def collect(async_gen):
 
 
 class BaseWatcherTest(unittest.IsolatedAsyncioTestCase):
+    tmp_dir: Path
+    instances: list[Any]
+    context: FakeContext
+    config: dict[str, Any]
+
     async def asyncSetUp(self):
         self.tmp_dir = PLUGIN_DIR / "tests" / f"_runtime_tmp_{os.getpid()}_{time.time_ns()}"
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -544,8 +553,8 @@ class FetcherHelpersTest(unittest.IsolatedAsyncioTestCase):
 
     def test_time_utc8_and_selector_validation(self) -> None:
         import calendar
-        from datetime import datetime, timezone
-        stamp = calendar.timegm(datetime(2026, 12, 19, 1, 30, tzinfo=timezone.utc).timetuple())
+        from datetime import datetime
+        stamp = calendar.timegm(datetime(2026, 12, 19, 1, 30, tzinfo=UTC).timetuple())
         struct = time.gmtime(stamp)
         formatted, ts = fetchers._format_published_utc8(struct)
         self.assertEqual(formatted, "2026-12-19 09:30")
@@ -555,7 +564,7 @@ class FetcherHelpersTest(unittest.IsolatedAsyncioTestCase):
             fetchers.validate_css_selector("a[[")
 
     def test_rss_parse_cleans_tracks_dedups_sorts_and_formats(self) -> None:
-        rss = """<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+        rss = b"""<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <rss version=\"2.0\"><channel><title>Example EN</title>
 <item><title>Older</title><link>https://example.com/old?utm_source=x&amp;id=1</link><guid>old-1</guid>
 <pubDate>Fri, 18 Dec 2026 01:00:00 GMT</pubDate><description><![CDATA[<p>Older <img src=\"https://example.com/old.png\"> text</p>]]></description></item>
@@ -563,7 +572,7 @@ class FetcherHelpersTest(unittest.IsolatedAsyncioTestCase):
 <pubDate>Sat, 19 Dec 2026 01:30:00 GMT</pubDate><description>Newer body</description></item>
 <item><title>Duplicate link</title><link>https://example.com/new?utm_campaign=z&amp;id=2</link><guid>new-dup</guid>
 <pubDate>Sat, 19 Dec 2026 02:30:00 GMT</pubDate></item>
-</channel></rss>""".encode("utf-8")
+</channel></rss>"""
         result = fetchers.parse_rss_feed(rss, url="https://example.com/feed", source_key="rss:https://example.com/feed", max_excerpt_chars=500)
         self.assertEqual([i.title for i in result.items], ["Newer", "Older"])
         self.assertEqual(result.items[0].url, "https://example.com/new?id=2")
@@ -597,7 +606,7 @@ class FetcherHelpersTest(unittest.IsolatedAsyncioTestCase):
 
         def handler(request):
             if str(request.url).endswith("/feed"):
-                return httpx.Response(200, content=rss_bytes, headers={"content-type": "application/rss+xml", "etag": "\"e1\""})
+                return httpx.Response(200, content=rss_bytes, headers={"content-type": "application/rss+xml", "etag": '"e1"'})
             return httpx.Response(200, content=b"<html><head><title>Page</title><script>x()</script></head><body><div class='item'>Hello <a href='/more'>More</a></div><div class='item'>World</div></body></html>", headers={"content-type": "text/html"})
 
         async def resolver(host):
@@ -605,7 +614,7 @@ class FetcherHelpersTest(unittest.IsolatedAsyncioTestCase):
 
         fetcher = fetchers.UpdateFetcher(transport=httpx.MockTransport(handler), resolver=resolver)
         rss = await fetcher.fetch_rss("https://example.com/feed", source_key="rss:https://example.com/feed")
-        self.assertEqual(rss.etag, "\"e1\"")
+        self.assertEqual(rss.etag, '"e1"')
         self.assertEqual(len(rss.items), 1)
         self.assertEqual(rss.items[0].url, "https://example.com/a")
         page = await fetcher.fetch_webpage("https://example.com/news", source_key="webpage:https://example.com/news#sel:.item", css_selector=".item")
@@ -618,6 +627,7 @@ class FetcherHelpersTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_gzip_response_is_decoded_once(self) -> None:
         import gzip
+
         import httpx
         body = gzip.compress(b"hello gzip manual")
         def handler(request):
@@ -689,8 +699,8 @@ class FakeRuleFetcher:
                 f'{tu_html}{comb}</body></html>'
             )
             body = (
-                f'<html><head><meta http-equiv=Content-Type content="text/html; charset=windows-1252"></head>'
-                f'<body>' + "".join(f"<p>{line}</p>" for line in rules_text.splitlines() if line.strip()) + "</body></html>"
+                '<html><head><meta http-equiv=Content-Type content="text/html; charset=windows-1252"></head>'
+                '<body>' + "".join(f"<p>{line}</p>" for line in rules_text.splitlines() if line.strip()) + "</body></html>"
             ).encode("windows-1252")
             headers = {"etag": etag or f'"{which}-{version}"', "last-modified": "Wed, 23 Dec 2026 17:00:20 GMT", "content-type": "text/html"}
         else:
@@ -942,7 +952,6 @@ class RuleEngineTest(unittest.TestCase):
         )
 
     def test_version_store_roundtrip_promote_and_restart(self) -> None:
-        import tempfile
         import shutil
         root = PLUGIN_DIR / "tests" / f"_rule_store_tmp_{time.time_ns()}"
         try:
@@ -951,13 +960,18 @@ class RuleEngineTest(unittest.TestCase):
             store.save_current("ftc_rules", b"raw13", "text13", m13, keep_previous=False)
             m14 = rule_updates.RuleVersionMeta(source_key="ftc_rules", version="TU14", manual_url="https://x/manual", etag="e14", from_version="TU13")
             store.save_pending("ftc_rules", b"raw14", "text14", m14)
-            self.assertEqual(store.get_current("ftc_rules")[0].version, "TU13")
+            cur13 = store.get_current("ftc_rules")
+            assert cur13 is not None
+            self.assertEqual(cur13[0].version, "TU13")
             self.assertTrue(store.promote_pending("ftc_rules"))
             restarted = rule_updates.RuleVersionStore(root)
-            self.assertEqual(restarted.get_current("ftc_rules")[0].version, "TU14")
-            self.assertEqual(restarted.get_previous("ftc_rules")[0].version, "TU13")
-            self.assertEqual(restarted.get_current("ftc_rules")[1], "text14")
-            self.assertEqual(restarted.get_previous("ftc_rules")[1], "text13")
+            cur14 = restarted.get_current("ftc_rules")
+            prev13 = restarted.get_previous("ftc_rules")
+            assert cur14 is not None and prev13 is not None
+            self.assertEqual(cur14[0].version, "TU14")
+            self.assertEqual(prev13[0].version, "TU13")
+            self.assertEqual(cur14[1], "text14")
+            self.assertEqual(prev13[1], "text13")
             self.assertIsNone(restarted.get_pending("ftc_rules"))
         finally:
             shutil.rmtree(root, ignore_errors=True)
@@ -1382,28 +1396,24 @@ class V3FeaturesTest(BaseWatcherTest):
         self.assertIn("github_releases", out_gh[0])
         self.assertIn("SDK v10.3.0", out_gh[0])
 
-        # 3) Official rule discovery probe (FTC) via mocked discover_manual_details
-        fake_disc = rule_updates.ManualDiscovery(
-            html_url="https://ftc-resources.firstinspires.org/ftc/game/cm-html",
-            pdf_url="https://ftc-resources.firstinspires.org/ftc/game/cm",
-            version_hint="TU15",
-            tu_pdf_url="https://ftc-resources.firstinspires.org/ftc/game/tu-15",
-            tu_links=[("TU14", "https://ftc-resources.firstinspires.org/ftc/game/tu-14"), ("TU15", "https://ftc-resources.firstinspires.org/ftc/game/tu-15")],
-            combined_tu_url="https://ftc-resources.firstinspires.org/ftc/game/tu-combined",
+        # 3) Official rule discovery probe (FTC) exercising real _discover_rule_manual + discover_manual_details
+        rule_fetcher = FakeRuleFetcher()
+        rule_fetcher.set_rule(
+            "ftc",
+            "TU15",
+            RULES_V14,
+            tu_links=[
+                ("TU14", "https://ftc-resources.firstinspires.org/ftc/game/tu-14"),
+                ("TU15", "https://ftc-resources.firstinspires.org/ftc/game/tu-15"),
+            ],
         )
-        orig_disc = plugin_module.discover_manual_details
-        async def _fake_disc(_fetcher, _spec):
-            return fake_disc
-        plugin_module.discover_manual_details = _fake_disc
-        try:
-            out_ftc = await collect(instance.cmd_watch_probe(FakeEvent("/watch_probe ftc", umo=umo)))
-        finally:
-            plugin_module.discover_manual_details = orig_disc
+        rule_instance, _ = await self.build(rule_fetcher)
+        out_ftc = await collect(rule_instance.cmd_watch_probe(FakeEvent("/watch_probe ftc", umo=umo)))
         self.assertIn("只读探测 · FTC Competition Manual", out_ftc[0])
         self.assertIn("HTML（官方 cm-html）", out_ftc[0])
         self.assertIn("可回溯往期 TU：2 期", out_ftc[0])
         # Probe must not create any rule baseline or send any message
-        self.assertIsNone(instance._rule_store.get_current("ftc_rules"))
+        self.assertIsNone(rule_instance._rule_store.get_current("ftc_rules"))
         self.assertEqual(self.context.sent, [])
 
     async def test_inline_version_noise_stripped_and_tu_first_watch_test_ai(self) -> None:

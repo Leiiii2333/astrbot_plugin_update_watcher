@@ -1,0 +1,30 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+exclude = ["web_src", "views", ".scratch", "tmp*"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "C4", "Q"]
+ignore = ["E501"]
+
+[tool.basedpyright]
+typeCheckingMode = "standard"
+pythonVersion = "3.12"
+extraPaths = ["../../.."]
+include = [
+    "cards.py",
+    "fetchers.py",
+    "main.py",
+    "rule_updates.py",
+    "store.py",
+    "summarizer.py",
+    "scripts",
+    "tests",
+    ".cursor/skills/verify-update-watcher/scripts",
+]
+exclude = ["web_src", "views", ".scratch", "tmp*", "**/__pycache__"]
+reportMissingModuleSource = "none"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-o", "tmp_path_retention_policy=none", "--basetemp=.scratch/pytest-tmp"]
