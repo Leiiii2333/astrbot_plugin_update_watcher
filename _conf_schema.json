@@ -56,8 +56,8 @@
   "summary_provider_id": {
     "description": "摘要使用的 Chat Provider ID",
     "type": "string",
-    "default": "deepseek/deepseek-flash",
-    "hint": "固定模型或自动解析失败时的回退 Provider ID；留空则仅使用核心解析的模型。"
+    "default": "",
+    "hint": "固定模型或自动解析失败时的回退 Provider ID；留空则自动跟随当前会话 / AstrBot 核心默认模型。"
   },
   "summary_model_mode": {
     "description": "摘要模型选择模式",

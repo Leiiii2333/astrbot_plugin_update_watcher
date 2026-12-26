@@ -55,20 +55,35 @@ def _install_astrbot_stubs() -> None:
         def command(cls, *args, **kwargs):
             return cls._mark("command", *args, **kwargs)
 
+    class _MessageChain:
+        def __init__(self):
+            self.chain = []
+            self.text = ""
+
+        def message(self, text):
+            self.text = text
+            return self
+
     event_mod: Any = types.ModuleType("astrbot.api.event")
     event_mod.__path__ = []
     event_mod.AstrMessageEvent = type("AstrMessageEvent", (), {})
     event_mod.filter = _Filter()
-    event_mod.MessageChain = type("MessageChain", (), {})
+    event_mod.MessageChain = _MessageChain
 
     class _Star:
         def __init__(self, context, config=None):
             self.context = context
 
+    class _StarTools:
+        @classmethod
+        def get_data_dir(cls, plugin_name: str | None = None) -> Path:
+            return PLUGIN_DIR / "plugin_data" / (plugin_name or "astrbot_plugin_update_watcher")
+
     star: Any = types.ModuleType("astrbot.api.star")
     star.__path__ = []
     star.Context = type("Context", (), {})
     star.Star = _Star
+    star.StarTools = _StarTools
 
     class _StubResponse:
         def __init__(self, data=None, status_code=200):
@@ -100,15 +115,6 @@ def _install_astrbot_stubs() -> None:
     core.__path__ = []
     msg_mod: Any = types.ModuleType("astrbot.core.message")
     msg_mod.__path__ = []
-
-    class _MessageChain:
-        def __init__(self):
-            self.chain = []
-            self.text = ""
-
-        def message(self, text):
-            self.text = text
-            return self
 
     result_mod: Any = types.ModuleType("astrbot.core.message.message_event_result")
     result_mod.MessageChain = _MessageChain

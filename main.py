@@ -18,11 +18,9 @@ from pathlib import Path
 from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
-from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.star import Context, Star
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.star import Context, Star, StarTools
 from astrbot.api.web import error_response, json_response, request
-from astrbot.core.message.message_event_result import MessageChain
-from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from .cards import (
     build_digest_card,
@@ -261,8 +259,12 @@ class UpdateWatcherPlugin(Star):
         super().__init__(context)
         # Keep AstrBotConfig reference intact so Dashboard hot-reloads take effect live.
         self.config: Any = config if config is not None else {}
-        self._data_dir = Path(data_dir) if data_dir is not None else self._resolve_data_dir()
-        self._plugin_data_dir = self._data_dir / "plugin_data" / PLUGIN_NAME
+        if data_dir is not None:
+            self._data_dir = Path(data_dir)
+            self._plugin_data_dir = self._data_dir / "plugin_data" / PLUGIN_NAME
+        else:
+            self._plugin_data_dir = self._resolve_plugin_data_dir()
+            self._data_dir = self._plugin_data_dir.parent.parent
         self.store = WatcherStore(self._plugin_data_dir / "watcher.db")
         self._rule_store = RuleVersionStore(self._plugin_data_dir / "rule_versions")
         self._injected_fetcher = fetcher
@@ -275,11 +277,11 @@ class UpdateWatcherPlugin(Star):
         self._register_web_apis(context)
 
     @staticmethod
-    def _resolve_data_dir() -> Path:
+    def _resolve_plugin_data_dir() -> Path:
         try:
-            return Path(get_astrbot_data_path())
+            return Path(StarTools.get_data_dir(PLUGIN_NAME))
         except Exception:  # pragma: no cover
-            return Path("data")
+            return Path("data") / "plugin_data" / PLUGIN_NAME
 
     def _now(self) -> float:
         return float(self._now_fn())
@@ -1386,6 +1388,11 @@ class UpdateWatcherPlugin(Star):
                 continue
             to_send = items[:max_per_poll]
             overflow = items[max_per_poll:]
+            sub_provider_id = (
+                ((await self._resolve_rule_provider_id(sub.umo)) or provider_id)
+                if (global_llm and sub.summary_enabled)
+                else ""
+            )
             rows: list[tuple[FeedItem, SummaryResult]] = []
             try:
                 for item in to_send:
@@ -1393,7 +1400,7 @@ class UpdateWatcherPlugin(Star):
                         self.context, item,
                         source_name=sub.name or sub.source_key,
                         enable_llm=global_llm and sub.summary_enabled,
-                        provider_id=provider_id,
+                        provider_id=sub_provider_id,
                         max_source_chars=max_source_chars,
                     )
                     rows.append((item, summary))
@@ -1450,7 +1457,7 @@ class UpdateWatcherPlugin(Star):
             max_failures = _safe_int(self.config.get("max_failures_before_trip", 5), 5, minimum=1, maximum=20)
             max_per_poll = _safe_int(self.config.get("max_items_per_poll_per_sub", 5), 5, minimum=1, maximum=20)
             global_llm = bool(self.config.get("enable_llm_summary", True))
-            provider_id = str(self.config.get("summary_provider_id", "deepseek/deepseek-flash") or "").strip()
+            provider_id = str(self.config.get("summary_provider_id", "") or "").strip()
             max_source_chars = _safe_int(
                 self.config.get("summary_max_source_chars", 5000), 5000, minimum=500, maximum=20000
             )
@@ -1623,6 +1630,11 @@ class UpdateWatcherPlugin(Star):
 
                     to_send = pending[:max_per_poll]
                     overflow = pending[max_per_poll:]
+                    sub_provider_id = (
+                        ((await self._resolve_rule_provider_id(sub.umo)) or provider_id)
+                        if (global_llm and sub.summary_enabled)
+                        else ""
+                    )
                     rows: list[tuple[FeedItem, SummaryResult]] = []
                     try:
                         for item in to_send:
@@ -1630,7 +1642,7 @@ class UpdateWatcherPlugin(Star):
                                 self.context, item,
                                 source_name=sub.name or sub.source_key,
                                 enable_llm=global_llm and sub.summary_enabled,
-                                provider_id=provider_id,
+                                provider_id=sub_provider_id,
                                 max_source_chars=max_source_chars,
                             )
                             rows.append((item, summary))

@@ -16,7 +16,6 @@ Run `scripts/check.ps1` (runs `ruff`, `basedpyright`, `scripts/lint_guardrails.p
 | No `cardkit.v1.card` (use `im.v1.message.acreate(msg_type="interactive")`) | `scripts/lint_guardrails.py` |
 | No `subprocess.DETACHED_PROCESS` on Windows (use `CREATE_NEW_PROCESS_GROUP \| CREATE_NO_WINDOW`) | `scripts/lint_guardrails.py` |
 | No `> $null` redirection in `.ps1` (use `\| Out-Null`) | `scripts/lint_guardrails.py` |
-| Keep `metadata.yaml` free of `repo:` while under local update lock | `scripts/lint_guardrails.py` + `astrbot-ops/scripts/check_ops_hygiene.py` |
 | Keep pytest temp dirs out of repo root (avoid ACL-locked `tmp*`) | `pyproject.toml` (`--basetemp=.scratch/pytest-tmp`) |
 | Cover real PDF footer noise, `304` `update_current_meta`, real `/watch_probe`, and Feishu 3-tag header limit | `tests/test_update_watcher.py` (`scripts/check.ps1`) |
 | Judgment calls before phone deploy: verify external scopes/URLs live instead of assuming, and inspect diff for untested branches | Human / diff-review pass (see `astrbot-ops/docs/phone-gotchas.md`) |

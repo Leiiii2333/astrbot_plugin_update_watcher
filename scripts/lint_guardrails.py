@@ -18,7 +18,6 @@ SKIP_DIRS = {".git", ".scratch", "__pycache__", ".pytest_cache", ".ruff_cache", 
 RE_CARDKIT = re.compile(r"\bcardkit\.v1\.card\b")
 RE_DETACHED = re.compile(r"\bDETACHED_PROCESS\b")
 RE_PS_NULL_REDIR = re.compile(r"(?:^|[^|])\d*>\s*\$null\b", re.IGNORECASE)
-RE_META_REPO = re.compile(r"^\s*repo\s*:", re.MULTILINE)
 
 
 def _iter_repo_files(root: Path) -> list[Path]:
@@ -88,13 +87,6 @@ def check_file(path: Path, *, repo_root: Path = REPO_ROOT) -> list[str]:
                     f"{rel}:{lineno}: Do not use '> $null' in PowerShell (can create a literal '$null' file). "
                     "Use '| Out-Null' or '$null = ...' instead."
                 )
-
-    elif path.name == "metadata.yaml":
-        if RE_META_REPO.search(text):
-            errors.append(
-                f"{rel}: metadata.yaml must not declare 'repo:' while under local update lock "
-                "(remove 'repo:' or update astrbot-ops/scripts/check_ops_hygiene.py if publishing upstream)."
-            )
 
     return errors
 

@@ -1,9 +1,26 @@
 name: astrbot_plugin_update_watcher
 display_name: FTC/FRC 规则更新与多源 RSS 推送
 short_desc: FTC/FRC 官方 HTML 规则自动对比、历史 TU 回溯与多源 RSS/GitHub/JSON Feed 推送。
-desc: 面向机器人队伍的 FTC/FRC 规则演变追踪与多源推送插件。FTC 抓取官方 HTML 手册、FRC 优先探测官方 HTML 并自动回退 PDF，按字符集准确解码转为结构化 Markdown，条款级对比并推送队员友好双按钮飞书 Card 2.0（新版手册 + 官方 Team Update PDF）。支持长期 TU 演变时间线、按规则编号检索、一键回溯往期 TU PDF，并原生支持 RSS/Atom、GitHub Releases、JSON Feed、网页监控、关键词过滤、独立轮询间隔与免打扰汇总补发。
-author: Minec
-version: 3.0.0
+desc: 面向机器人队伍的 FTC/FRC 规则演变追踪与多源推送插件。FTC 抓取官方 HTML 手册、FRC 优先探测官方 HTML 并自动回退 PDF，按字符集准确解码转为结构化 Markdown，条款级对比并推送队员友好双按钮飞书 Card 2.0（新版手册 + 官方 Team Update PDF），其他平台自动降级纯文本。支持长期 TU 演变时间线、按规则编号与跨版本 AI 检索、一键回溯往期 TU PDF，并原生支持 RSS/Atom、GitHub Releases、JSON Feed、网页监控、关键词过滤、独立轮询间隔与免打扰汇总补发。
+author: Leiiii2333
+version: "3.0.0"
+repo: https://github.com/Leiiii2333/astrbot_plugin_update_watcher
+social_link: https://github.com/Leiiii2333
+category: utility
+tags:
+  - ftc
+  - frc
+  - rss
+  - github
+  - rules
+  - monitor
+  - feishu
+support_platforms:
+  - lark
+  - aiocqhttp
+  - telegram
+  - discord
+  - weixin_oc
 astrbot_version: ">=4.30,<5"
 views:
   - name: console

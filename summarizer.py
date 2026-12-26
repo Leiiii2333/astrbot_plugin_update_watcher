@@ -116,7 +116,7 @@ async def summarize_item_structured(
     *,
     source_name: str = "",
     enable_llm: bool = True,
-    provider_id: str = "deepseek/deepseek-flash",
+    provider_id: str = "",
     max_source_chars: int = 5000,
     timeout_seconds: float = 45.0,
 ) -> SummaryResult:
@@ -160,7 +160,7 @@ async def summarize_item(
     *,
     source_name: str = "",
     enable_llm: bool = True,
-    provider_id: str = "deepseek/deepseek-flash",
+    provider_id: str = "",
     max_source_chars: int = 5000,
     timeout_seconds: float = 45.0,
 ) -> tuple[str, bool]:
