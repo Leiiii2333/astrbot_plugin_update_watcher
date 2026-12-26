@@ -1923,7 +1923,7 @@ class UpdateWatcherPlugin(Star):
         feed_sources = await self._feed_sources_summary(subs)
         return json_response({
             "plugin": PLUGIN_NAME,
-            "version": "3.0.0",
+            "version": "3.0.1",
             "configured": {
                 "enabled": bool(self.config.get("enabled", True)),
                 "poll_interval_minutes": _safe_int(self.config.get("poll_interval_minutes", 30), 30, minimum=5, maximum=1440),
@@ -2874,7 +2874,7 @@ class UpdateWatcherPlugin(Star):
         channel_label = "飞书 Card 2.0 可用" if self._lark_target(umo) is not None else "纯文本通道"
 
         lines = [
-            "【更新监控状态检查 · v3.0.0】",
+            "【更新监控状态检查 · v3.0.1】",
             f"- 调度引擎：{loop_label} | 全局间隔：{interval} 分钟 | 首次静默建基线：{'开' if self.config.get('seed_on_first_run', True) else '关'}",
             f"- LLM 摘要：{llm_label}",
             f"- 免打扰时段：{quiet_label}",
