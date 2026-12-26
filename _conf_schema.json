@@ -11,6 +11,18 @@
     "default": true,
     "hint": "开启后优先探测 FRC 官方 HTML 手册，若 HTML 不存在、解析异常或 Last-Modified 早于官方 PDF 则自动回退 PDF；首次基线与跨格式切换均静默。"
   },
+  "ftc_rules_page_url": {
+    "description": "FTC 官方规则入口页覆写（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "留空默认使用 FIRST 永久入口 https://ftc-resources.firstinspires.org/ftc/game；仅在未来官方更换域名或路径时填写覆写。"
+  },
+  "frc_rules_page_url": {
+    "description": "FRC 官方规则入口页覆写（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "留空默认使用 FIRST 永久入口 https://www.firstinspires.org/resources/library/frc/season-materials；仅在未来官方更换路径时填写覆写。"
+  },
   "enabled": {
     "description": "启用后台自动轮询",
     "type": "bool",

@@ -57,7 +57,9 @@ from .rule_updates import (
     discover_manual_details,
     extract_document_text,
     extract_pdf_text,
+    extract_season_id,
     extract_version,
+    is_season_rollover,
     normalize_rule_text,
     normalize_tu_label,
     render_diff_markdown,
@@ -531,9 +533,19 @@ class UpdateWatcherPlugin(Star):
             return value
         return str(value or "").strip().lower() not in ("0", "false", "off", "no", "")
 
+    def _get_rule_spec(self, key: str) -> RuleSourceSpec:
+        """Return official RuleSourceSpec with optional user-configured page_url override."""
+        base = RULE_SOURCE_SPECS[key]
+        cfg_key = "ftc_rules_page_url" if key == FTC_RULES_KEY else "frc_rules_page_url"
+        override = str(self.config.get(cfg_key, "") or "").strip()
+        if override.startswith(("http://", "https://")):
+            return RuleSourceSpec(base.key, base.label, override, base.language)
+        return base
+
     def _rule_status(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
-        for spec in RULE_SOURCE_SPECS.values():
+        for key in RULE_SOURCE_KEYS:
+            spec = self._get_rule_spec(key)
             current = self._rule_store.get_current(spec.key)
             previous = self._rule_store.get_previous(spec.key)
             pending = self._rule_store.get_pending(spec.key)
@@ -667,6 +679,7 @@ class UpdateWatcherPlugin(Star):
             title=title,
             source_format=source_format,
             tu_pdf_url=tu_pdf_url,
+            season=extract_season_id(spec.key, final_url, title=title, text=text[:2000]),
         )
         return {
             "not_modified": False,
@@ -923,7 +936,8 @@ class UpdateWatcherPlugin(Star):
         return all_complete
 
     async def _poll_rule_sources(self, stats: dict[str, Any], *, source_key: str | None = None, force_fetch: bool = False) -> None:
-        for spec in RULE_SOURCE_SPECS.values():
+        for key in RULE_SOURCE_KEYS:
+            spec = self._get_rule_spec(key)
             if source_key and source_key != spec.key:
                 continue
             if not self._rule_enabled(spec.key):
@@ -963,6 +977,22 @@ class UpdateWatcherPlugin(Star):
                 logger.info("[%s] 已静默建立 %s 规则基线：%s (%s)", PLUGIN_NAME, spec.label, meta.version, meta.effective_format())
                 continue
             old_meta, old_normalized = current
+            rolled, roll_reason = is_season_rollover(old_meta, meta)
+            if rolled:
+                old_season_label = (
+                    old_meta.season
+                    or extract_season_id(spec.key, old_meta.manual_url, title=old_meta.title)
+                    or old_meta.version
+                )
+                archived_dir = store.archive_season(spec.key, old_season_label)
+                store.save_current(spec.key, raw, normalized, meta, keep_previous=False)
+                store.save_state(spec.key, last_checked_at=self._now(), last_status=candidate.get("status_code"), last_error="")
+                stats["rule_baselines"] += 1
+                logger.info(
+                    "[%s] 检测到 %s 跨赛季切换（%s），已将旧赛季归档至 seasons/%s 并静默重建新赛季基线（%s）。",
+                    PLUGIN_NAME, spec.label, roll_reason, archived_dir.name, meta.version,
+                )
+                continue
             if old_meta.effective_format() != meta.effective_format():
                 # Format switched (e.g. legacy PDF -> HTML, or FRC HTML <-> PDF fallback):
                 # silently rebuild baseline to prevent format-noise false diffs.
@@ -1048,7 +1078,7 @@ class UpdateWatcherPlugin(Star):
                 "errors": [],
             }
             for key in keys:
-                spec = RULE_SOURCE_SPECS[key]
+                spec = self._get_rule_spec(key)
                 src_res: dict[str, Any] = {
                     "archived": 0, "skipped": 0, "analyzed": 0, "failed": 0, "used_combined": False, "errors": [],
                 }
@@ -1177,7 +1207,7 @@ class UpdateWatcherPlugin(Star):
 
     async def analyze_tu_archive(self, source_key: str, tu_version: str, *, umo: str = "") -> dict[str, Any]:
         """Generate (or return cached) AI Chinese summary for one archived TU entry."""
-        spec = RULE_SOURCE_SPECS[source_key]
+        spec = self._get_rule_spec(source_key)
         label = normalize_tu_label(tu_version)
         entry = self._rule_store.get_tu_archive(source_key, label)
         if entry is None:
@@ -2533,7 +2563,7 @@ class UpdateWatcherPlugin(Star):
                 target_rule_key = target_sub.source_type
 
         if target_rule_key:
-            spec = RULE_SOURCE_SPECS[target_rule_key]
+            spec = self._get_rule_spec(target_rule_key)
             current = self._rule_store.get_current(spec.key)
             diffs = self._rule_store.list_diffs(spec.key)
             meta = current[0] if current else None
@@ -2712,7 +2742,7 @@ class UpdateWatcherPlugin(Star):
             rule_key = sub.source_type
 
         if rule_key:
-            spec = RULE_SOURCE_SPECS[rule_key]
+            spec = self._get_rule_spec(rule_key)
             try:
                 discovery = await self._discover_rule_manual(spec)
                 if spec.key == FRC_RULES_KEY:

@@ -10,6 +10,7 @@ import io
 import json
 import logging
 import re
+import shutil
 import time
 import unicodedata
 from dataclasses import asdict, dataclass, field
@@ -77,6 +78,7 @@ class RuleVersionMeta:
     counts: dict[str, int] = field(default_factory=dict)
     source_format: str = ""
     tu_pdf_url: str = ""
+    season: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RuleVersionMeta:
@@ -88,7 +90,7 @@ class RuleVersionMeta:
         for key in (
             "etag", "last_modified", "sha256", "normalized_sha256",
             "source_page_url", "title", "from_version", "diff_json",
-            "diff_markdown", "source_format", "tu_pdf_url",
+            "diff_markdown", "source_format", "tu_pdf_url", "season",
         ):
             fields[key] = str(fields.get(key) or "")
         counts = fields.get("counts")
@@ -151,6 +153,50 @@ def normalize_tu_label(num_or_label: int | str) -> str:
 
 
 _RULE_ID_SCAN_RE = re.compile(r"\b([A-Z]\d{3})\b")
+
+
+def extract_season_id(source_key: str, manual_url: str, *, title: str = "", text: str = "") -> str:
+    """Derive a stable season identifier (e.g. 'frc2027' or 'BIOBUZZ') without hardcoding any season."""
+    decoded_url = unquote(manual_url or "")
+    head = (text or "")[:2000]
+    if source_key == FRC_RULES_KEY:
+        m = re.search(r"/frc(20\d{2})/", decoded_url, re.I)
+        if m:
+            return f"frc{m.group(1)}"
+        m = re.search(r"\b(20\d{2})\s*Game\s*Manual\b", f"{decoded_url} {title} {head}", re.I)
+        if m:
+            return f"frc{m.group(1)}"
+        return ""
+
+    # FTC: extract game name prefix from redirected filename, e.g. 'BIOBUZZ Competition Manual - TU15.htm'
+    path_name = unquote(urlsplit(manual_url or "").path or "").rsplit("/", 1)[-1]
+    m_ftc = re.match(r"^\s*([A-Za-z][A-Za-z0-9 _-]{1,40}?)\s+Competition\s+Manual\b", path_name, re.I)
+    if m_ftc:
+        cand = _safe_part(m_ftc.group(1).strip())
+        if cand and cand.lower() not in ("ftc", "first", "the", "manual", "cm", "cm-html"):
+            return cand
+    m_yr = re.search(r"\b(20\d{2})\s*[-–]\s*(20\d{2})\b", f"{title}\n{head}")
+    if m_yr:
+        return f"{m_yr.group(1)}-{m_yr.group(2)}"
+    return ""
+
+
+def is_season_rollover(old_meta: RuleVersionMeta, new_meta: RuleVersionMeta) -> tuple[bool, str]:
+    """Detect whether a new manual belongs to a different FTC/FRC season than the current baseline."""
+    old_season = (
+        old_meta.season or extract_season_id(old_meta.source_key, old_meta.manual_url, title=old_meta.title)
+    ).strip()
+    new_season = (
+        new_meta.season or extract_season_id(new_meta.source_key, new_meta.manual_url, title=new_meta.title)
+    ).strip()
+    if old_season and new_season and old_season.lower() != new_season.lower():
+        return True, f"season changed: {old_season} -> {new_season}"
+
+    old_num, _ = _tu_sort_key(old_meta.version)
+    new_num, _ = _tu_sort_key(new_meta.version)
+    if old_num >= 3 and 0 <= new_num <= 1 and new_num < old_num:
+        return True, f"TU reset: {old_meta.version} -> {new_meta.version}"
+    return False, ""
 
 
 def extract_rule_ids(text: str, *, limit: int = 120) -> list[str]:
@@ -337,6 +383,28 @@ class RuleVersionStore:
 
     def discard_pending(self, source_key: str) -> None:
         self._clear_slot(source_key, "pending")
+
+    def archive_season(self, source_key: str, season_label: str = "") -> Path:
+        """Move current season's history/diffs/tu_archive under ``seasons/<label>/`` so a new season starts clean."""
+        base = self._dir(source_key)
+        seasons_root = base / "seasons"
+        seasons_root.mkdir(parents=True, exist_ok=True)
+        safe_label = _safe_part(season_label or f"season_{int(time.time())}")
+        dest = seasons_root / safe_label
+        if dest.exists():
+            dest = seasons_root / f"{safe_label}_{int(time.time())}"
+        dest.mkdir(parents=True, exist_ok=True)
+
+        for sub_name in ("history", "diffs", "tu_archive"):
+            src = base / sub_name
+            if src.exists():
+                shutil.move(str(src), str(dest / sub_name))
+        cur_meta = self._file(source_key, "current", "json")
+        if cur_meta.is_file():
+            shutil.copy2(cur_meta, dest / "last_current.json")
+        self._clear_slot(source_key, "previous")
+        self._clear_slot(source_key, "pending")
+        return dest
 
     def save_diff(self, source_key: str, old_version: str, new_version: str, diff: dict[str, Any], report_md: str) -> dict[str, str]:
         diff_dir = self._dir(source_key) / "diffs"

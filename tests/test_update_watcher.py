@@ -1577,6 +1577,74 @@ class V3FeaturesTest(BaseWatcherTest):
         self.assertIn("官方 TU 摘要", tags)
         self.assertFalse(any("0" in t for t in tags))
 
+    async def test_season_rollover_archives_old_season_and_rebuilds_baseline(self) -> None:
+        """Cross-season transition (e.g. TU15 -> TU00 or frc2027 -> frc2028) must archive old season, not diff two games."""
+        # 1) Pure season detector checks (FTC & FRC)
+        old_frc = rule_updates.RuleVersionMeta(
+            source_key="frc_rules",
+            version="TU22",
+            manual_url="https://firstfrc.blob.core.windows.net/frc2027/Manual/2027GameManual.pdf",
+        )
+        new_frc = rule_updates.RuleVersionMeta(
+            source_key="frc_rules",
+            version="TU00",
+            manual_url="https://firstfrc.blob.core.windows.net/frc2028/Manual/2028GameManual.pdf",
+        )
+        rolled_frc, reason_frc = rule_updates.is_season_rollover(old_frc, new_frc)
+        self.assertTrue(rolled_frc)
+        self.assertIn("frc2027", reason_frc)
+        self.assertIn("frc2028", reason_frc)
+
+        # Same-season TU increment must NOT trigger rollover
+        same_frc = rule_updates.RuleVersionMeta(
+            source_key="frc_rules",
+            version="TU23",
+            manual_url="https://firstfrc.blob.core.windows.net/frc2027/Manual/2027GameManual.pdf",
+        )
+        self.assertFalse(rule_updates.is_season_rollover(old_frc, same_frc)[0])
+
+        # 2) End-to-end FTC season rollover via poll_once()
+        fetcher = FakeRuleFetcher()
+        fetcher.set_rule("ftc", "TU15", RULES_V14)
+        instance, _ = await self.build(fetcher, {"ftc_rules_enabled": True, "frc_rules_enabled": False})
+        await instance.store.upsert_subscription(
+            umo="aiocqhttp:GroupMessage:100",
+            source_type="ftc_rules",
+            url=rule_updates.FTC_MANUAL_PAGE_URL,
+            name="FTC",
+        )
+        await instance.poll_once()
+        instance._rule_store.save_tu_archive("ftc_rules", "TU15", pdf_url="https://ex/tu-15", markdown="Old season TU15")
+        self.assertEqual(len(instance._rule_store.list_tu_archives("ftc_rules")), 1)
+
+        # Simulate next season kickoff: redirected filename changes game name & resets to TU00
+        fetcher.set_rule("ftc", "TU00", "1 Brand New Game\nR101 Completely different robot rules.", etag='"new-season-0"')
+        fetcher.versions["ftc"]["final_url"] = (
+            "https://ftc-resources.firstinspires.org/ftc/game/cm-html/NEXTGAME%20Competition%20Manual%20-%20TU00.htm"
+        )
+        stats = await instance.poll_once()
+        self.assertEqual(stats["rule_updates_detected"], 0)
+        self.assertEqual(stats["rule_baselines"], 1)
+        self.assertEqual(self.context.sent, [])
+        # Current season is clean (no old TU15 mixed in); old season safely preserved under seasons/BIOBUZZ
+        self.assertEqual(instance._rule_store.list_tu_archives("ftc_rules"), [])
+        cur = instance._rule_store.get_current("ftc_rules")
+        assert cur is not None
+        self.assertEqual(cur[0].version, "TU00")
+        self.assertEqual(cur[0].season, "NEXTGAME")
+        archived_dir = instance._rule_store._dir("ftc_rules") / "seasons" / "BIOBUZZ"
+        self.assertTrue((archived_dir / "tu_archive" / "TU15.json").is_file())
+        self.assertTrue((archived_dir / "history" / "TU15.md").is_file())
+
+    async def test_custom_rule_page_url_override(self) -> None:
+        custom_url = "https://mirror.example.org/ftc/game-next"
+        instance, _ = await self.build(
+            FakeFetcher([]),
+            {"ftc_rules_page_url": custom_url, "frc_rules_page_url": ""},
+        )
+        self.assertEqual(instance._get_rule_spec("ftc_rules").page_url, custom_url)
+        self.assertEqual(instance._get_rule_spec("frc_rules").page_url, rule_updates.FRC_MANUAL_PAGE_URL)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
