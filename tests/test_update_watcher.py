@@ -1512,6 +1512,65 @@ class V3FeaturesTest(BaseWatcherTest):
         self.assertEqual(r_diff["counts"]["modified"], 1)
         self.assertIn("45 lbs", r_diff["changes"][0]["new"])
 
+    async def test_rule_304_backfills_tu_pdf_url_via_update_current_meta(self) -> None:
+        """Regression for c1e23fb: update_current_meta must serialize RuleVersionMeta via asdict on 304."""
+        fetcher = FakeRuleFetcher()
+        fetcher.set_rule("frc", "TU22", RULES_V14, as_html=False)
+        instance, _ = await self.build(fetcher, {"frc_rules_enabled": True, "ftc_rules_enabled": False})
+        await instance.store.upsert_subscription(
+            umo="aiocqhttp:GroupMessage:100",
+            source_type="frc_rules",
+            url=rule_updates.FRC_MANUAL_PAGE_URL,
+            name="FRC",
+        )
+        # Seed baseline with missing tu_pdf_url (simulating pre-v3.0.0 baseline)
+        await instance.poll_once()
+        cur = instance._rule_store.get_current("frc_rules")
+        assert cur is not None
+        meta_no_tu = rule_updates.RuleVersionMeta(
+            source_key=cur[0].source_key,
+            version=cur[0].version,
+            manual_url=cur[0].manual_url,
+            etag=cur[0].etag,
+            last_modified=cur[0].last_modified,
+            sha256=cur[0].sha256,
+            normalized_sha256=cur[0].normalized_sha256,
+            fetched_at=cur[0].fetched_at,
+            source_page_url=cur[0].source_page_url,
+            title=cur[0].title,
+            source_format=cur[0].source_format,
+            tu_pdf_url="",
+        )
+        instance._rule_store.update_current_meta("frc_rules", meta_no_tu)
+        cur_cleared = instance._rule_store.get_current("frc_rules")
+        assert cur_cleared is not None
+        self.assertEqual(cur_cleared[0].tu_pdf_url, "")
+
+        # Next poll hits 304 Not Modified and must backfill tu_pdf_url without crashing
+        await instance.poll_once()
+        cur_after = instance._rule_store.get_current("frc_rules")
+        assert cur_after is not None
+        self.assertIn("REBUILT_TeamUpdate22.pdf", cur_after[0].tu_pdf_url)
+
+    def test_card_tags_hide_zero_counts_and_stay_within_mobile_limit(self) -> None:
+        """Regression for c1e23fb: omit +0/0/0 tags and keep Feishu header text_tag_list <= 3."""
+        card = cards.build_rule_update_card(
+            source_label="FTC Competition Manual",
+            old_version="TU14",
+            new_version="TU15",
+            manual_url="https://ftc-resources.firstinspires.org/ftc/game/cm-html",
+            tu_pdf_url="https://ftc-resources.firstinspires.org/ftc/game/tu-15",
+            source_format="html",
+            counts={"added": 0, "modified": 0, "removed": 0},
+            summary_text="## 一句话重点\n- Green → Yellow",
+            used_ai=True,
+        )
+        tags = [t["text"]["content"] for t in card["header"]["text_tag_list"]]
+        self.assertLessEqual(len(tags), 3)
+        self.assertEqual(tags[0], "HTML")
+        self.assertIn("官方 TU 摘要", tags)
+        self.assertFalse(any("0" in t for t in tags))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
