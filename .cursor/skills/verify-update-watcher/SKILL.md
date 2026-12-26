@@ -22,7 +22,8 @@ $RUN = "verify-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
 ```
 
 - **Ready signal:** `launch --background` waits until `GET /__verify/health` returns `ready: true` and `initialized: true`, then prints JSON with `pid`, `url` (`http://127.0.0.1:<port>`), `data_dir`, `evidence_dir`, `version: "3.0.0"`, and `mode: "stub"`.
-- **Live upstream mode:** pass `--live-fetch` to use the real `UpdateFetcher` against FIRST / official RSS / GitHub endpoints instead of the deterministic stub fetcher (still uses disposable `data_dir` and never sends to real Feishu groups).
+- **Live upstream mode:** pass `--live-fetch` to use the real `UpdateFetcher` against FIRST / official RSS / GitHub / JSON Feed / Webpage endpoints instead of the deterministic stub fetcher (still uses disposable `data_dir` and never sends to real Feishu groups).
+- **Quiet-hours & immediate-delivery flags:** pass `--quiet-all-day` to configure `00:00`–`23:59` quiet hours for testing `quiet_queue` deferral and Digest Card 2.0 flush; pass `--no-seed-first` when you want the first poll to deliver/enqueue items instead of silently seeding baseline.
 - **Isolation:** each `--run-id` gets its own OS-assigned localhost port and disposable directory under `.scratch/.verify-runs/<run_id>` (override via `WATCHER_VERIFY_RUN_ROOT`). Multiple runs can run side by side safely; `launch` refuses to start if `<run_id>` already has a live PID.
 - **Teardown:** always run `& $PY $CTL cleanup --run-id $RUN` when done or after any failed run.
 
@@ -73,10 +74,11 @@ Drive real `@filter.command` and `@filter.permission_type(ADMIN)` handlers via `
 
 - **Browser driving:** open `url` from `launch` (`http://127.0.0.1:<port>/`) and interact using the real accessible labels from `views/console/`:
   - Top toolbar buttons: `刷新`, `新增订阅`
-  - Tabs: `规则更新与历程`, `订阅管理`, `投递状态与历史`
+  - Tabs: `监控总览`, `订阅管理`, `投递状态与历史`, `本地存储`
   - Rule source actions: `时间线与规则搜索`, `最近差异`, `回溯往期 TU`, `立即检查`
+  - Feed source card actions: `历史与 AI 分析`, `预览飞书卡片`, `立即检查`, `编辑订阅`
   - Subscription row icon titles: `编辑`, `预览飞书卡片`, `立即检查并推送`, `复位该目标熔断/退避`, `删除`
-  - Dialog actions: `保存`, `取消`, `删除`, `检索`, `AI 分析`, `查看完整差异`, `关闭`
+  - Dialog actions: `保存`, `取消`, `删除`, `检索`, `AI 分析`, `AI 摘要`, `对比选中项`, `总结最近 5 条演进`, `查看完整差异`, `确认执行`, `关闭`
 - **Direct Web API driving (same endpoints the Vue console calls):**
 
 ```powershell
@@ -85,13 +87,18 @@ Drive real `@filter.command` and `@filter.permission_type(ADMIN)` handlers via `
 & $PY $CTL api --run-id $RUN POST preview --json '{"id": 1}'
 ```
 
-### 3. Read-only DB & File Side-Effect Inspection
+### 3. Scheduled Poll & Read-only DB / File Side-Effect Inspection
 
-Verify database rows and `rule_versions/` files directly on disk after any mutation or read-only action:
+Trigger a real `plugin.poll_once()` cycle (without `--force` to test scheduled polling and quiet-hours queueing, or with `--force` to test forced refresh & quiet-queue flush) and verify database rows / `rule_versions/` / `seasons/` directly on disk:
 
 ```powershell
+& $PY $CTL poll --run-id $RUN --channel feishu
 & $PY $CTL db --run-id $RUN
 ```
+
+### 4. Live Feishu Test Group Surface
+
+To verify real Feishu Open Platform Card 2.0 rendering and phone-side network reachability (closing the mock `lark_api` stand-in gap), follow [features/live-feishu-test-group.md](features/live-feishu-test-group.md) against the standalone `机器人测试群` window with explicit user permission.
 
 ## Evidence
 
@@ -121,7 +128,7 @@ Tear down ONLY the exact instance started by this run:
 
 ## Helpers
 
-- `scripts/control_watcher.py` — self-contained executable CLI harness supporting `launch`, `doctor`, `im`, `api`, `db`, and `cleanup`. Run `& $PY $CTL --help` for full flags.
+- `scripts/control_watcher.py` — self-contained executable CLI harness supporting `launch`, `doctor`, `im`, `api`, `poll`, `db`, and `cleanup`. Run `& $PY $CTL --help` for full flags.
   - Requires `astrbot-dev/app/.venv/Scripts/python.exe` (which provides `astrbot`, `aiohttp`, `aiosqlite`, `httpx`, `feedparser`, `beautifulsoup4`, `pypdf`).
 
 ## Stand-in differences (local harness vs live phone AstrBot)

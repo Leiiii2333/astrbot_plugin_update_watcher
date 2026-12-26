@@ -326,7 +326,34 @@ async def _run_server(args: argparse.Namespace) -> None:
             )
 
         async def fetch_json_feed(self, url, **kwargs):
-            return await self.fetch_rss(url, **kwargs)
+            return fetchers.FetchResult(
+                items=[
+                    fetchers.FeedItem(
+                        source_key=kwargs.get("source_key", "json_feed:stub"),
+                        item_id="jf:verify1",
+                        title="JSON Feed Release Notes: G101 Telemetry Schema",
+                        url="https://www.jsonfeed.org/2026/12/g101-telemetry",
+                        version="1.1",
+                        published_at="2026-12-25 21:00",
+                        content_hash="jf-verify1",
+                        excerpt="JSON Feed item covering G101 scoring telemetry fields.",
+                        category="json_feed",
+                    ),
+                    fetchers.FeedItem(
+                        source_key=kwargs.get("source_key", "json_feed:stub"),
+                        item_id="jf:verify2",
+                        title="Unrelated newsletter spam",
+                        url="https://www.jsonfeed.org/2026/12/spam",
+                        version="1.1",
+                        published_at="2026-12-25 18:00",
+                        content_hash="jf-verify2",
+                        excerpt="Off-topic marketing blurb.",
+                        category="json_feed",
+                    ),
+                ],
+                content_hash="verify-json-feed",
+                status_code=200,
+            )
 
         async def fetch_github_releases(self, url, **kwargs):
             return fetchers.FetchResult(
@@ -348,13 +375,63 @@ async def _run_server(args: argparse.Namespace) -> None:
             )
 
         async def fetch_webpage(self, url, **kwargs):
-            return await self.fetch_rss(url, **kwargs)
+            selector = str(kwargs.get("css_selector") or "").strip()
+            last_hash = str(kwargs.get("last_content_hash") or "").strip()
+            cur_hash = f"wp-verify-v1:{selector}"
+            if last_hash and last_hash == cur_hash:
+                return fetchers.FetchResult(
+                    items=[],
+                    not_modified=True,
+                    content_hash=cur_hash,
+                    status_code=200,
+                )
+            sel_note = f" [{selector}]" if selector else ""
+            return fetchers.FetchResult(
+                items=[
+                    fetchers.FeedItem(
+                        source_key=kwargs.get("source_key", "webpage:stub"),
+                        item_id=f"wp:{cur_hash}",
+                        title=f"FTC Game Materials Page Updated{sel_note}",
+                        url=str(url),
+                        version=cur_hash[:12],
+                        published_at="2026-12-25 22:00",
+                        content_hash=cur_hash,
+                        excerpt=f"Detected HTML snapshot change{sel_note}: G101 handbook link refreshed.",
+                        category="webpage",
+                    )
+                ],
+                content_hash=cur_hash,
+                status_code=200,
+            )
+
+        async def _request_get(self, url, **kwargs):
+            u = str(url)
+            if "ftc-resources.firstinspires.org/ftc/game" in u and u.rstrip("/").endswith("/game"):
+                html = (
+                    '<html><body>'
+                    '<a href="https://ftc-resources.firstinspires.org/ftc/game/cm-html/BIOBUZZ%20Competition%20Manual%20-%20TU15.htm">Competition Manual HTML</a>'
+                    '<a href="https://ftc-resources.firstinspires.org/ftc/game/tu-15">Team Update 15</a>'
+                    '</body></html>'
+                )
+                return types.SimpleNamespace(status_code=200, text=html, content=html.encode("utf-8"), headers={}, url=u, raise_for_status=lambda: None)
+            if "season-materials" in u:
+                html = (
+                    '<html><body>'
+                    '<a href="https://firstfrc.blob.core.windows.net/frc2026/Manual/2026GameManual.pdf">2026 Game Manual</a>'
+                    '<a href="https://firstfrc.blob.core.windows.net/frc2026/Manual/TeamUpdates/TeamUpdate22.pdf">Team Update 22</a>'
+                    '</body></html>'
+                )
+                return types.SimpleNamespace(status_code=200, text=html, content=html.encode("utf-8"), headers={}, url=u, raise_for_status=lambda: None)
+            body = "<html><body><h1>12 Robot Rules</h1><p>R101 Maximum robot weight is 45 lbs.</p><p>G101 Autonomous bonus is 15 points.</p><p>R103 Battery must be secured.</p></body></html>"
+            return types.SimpleNamespace(status_code=200, text=body, content=body.encode("utf-8"), headers={}, url=u, raise_for_status=lambda: None)
 
         async def close(self):
             return None
 
     ctx = HarnessContext()
     fetcher = None if args.live_fetch else StubFetcher()
+    quiet_start = "00:00" if args.quiet_all_day else "23:00"
+    quiet_end = "23:59" if args.quiet_all_day else "07:30"
     plugin = plugin_mod.UpdateWatcherPlugin(
         ctx,
         {
@@ -362,9 +439,10 @@ async def _run_server(args: argparse.Namespace) -> None:
             "ftc_rules_enabled": True,
             "frc_rules_enabled": True,
             "enable_llm_summary": True,
+            "seed_on_first_run": not bool(args.no_seed_first),
             "quiet_hours_enabled": True,
-            "quiet_hours_start": "23:00",
-            "quiet_hours_end": "07:30",
+            "quiet_hours_start": quiet_start,
+            "quiet_hours_end": quiet_end,
             "quiet_hours_bypass_rules": True,
         },
         data_dir=data_dir,
@@ -373,6 +451,30 @@ async def _run_server(args: argparse.Namespace) -> None:
     await plugin.initialize()
 
     if args.seed:
+        # Seed an archived past FTC season first so cross-season browsing & deletion can be verified.
+        old_season_meta = rule_updates.RuleVersionMeta(
+            source_key="ftc_rules",
+            version="TU10",
+            manual_url="https://ftc-resources.firstinspires.org/ftc/game/cm-html/INTO_THE_DEEP%20Competition%20Manual%20-%20TU10.htm",
+            source_format="html",
+            tu_pdf_url="https://ftc-resources.firstinspires.org/ftc/game/tu-10",
+            fetched_at=1760000000.0,
+        )
+        plugin._rule_store.save_current(
+            "ftc_rules",
+            b"<html>into_the_deep_v10</html>",
+            "# INTO THE DEEP\nG201 Submersible zone scoring rules.",
+            old_season_meta,
+            keep_previous=False,
+        )
+        plugin._rule_store.save_tu_archive(
+            "ftc_rules",
+            "TU10",
+            pdf_url="https://ftc-resources.firstinspires.org/ftc/game/tu-10",
+            markdown="Team Update 10 (INTO THE DEEP)\nG201 Clarified submersible climb points.",
+        )
+        plugin._rule_store.archive_season("ftc_rules", "INTO_THE_DEEP")
+
         v14 = "# 12 Robot Rules\nR101 Maximum robot weight is 42 lbs.\nG101 Autonomous bonus is 10 points."
         v15 = "# 12 Robot Rules\nR101 Maximum robot weight is 45 lbs.\nG101 Autonomous bonus is 15 points.\nR103 Battery must be secured."
         m14 = rule_updates.RuleVersionMeta(
@@ -409,6 +511,37 @@ async def _run_server(args: argparse.Namespace) -> None:
             pdf_url="https://ftc-resources.firstinspires.org/ftc/game/tu-14",
             markdown="Team Update 14\nR101 Robot weight clarification.\nG101 Scoring details.",
         )
+
+        # Seed FRC baseline-only TU22 (no prior full manual diff -> exercises official_tu fallback)
+        # plus an official no-change TU21 (General: N/A / Game Manual: N/A -> exercises no_change badge).
+        frc_m22 = rule_updates.RuleVersionMeta(
+            source_key="frc_rules",
+            version="TU22",
+            manual_url="https://firstfrc.blob.core.windows.net/frc2026/Manual/2026GameManual.pdf",
+            source_format="pdf",
+            tu_pdf_url="https://firstfrc.blob.core.windows.net/frc2026/Manual/TeamUpdates/TeamUpdate22.pdf",
+            fetched_at=1798200000.0,
+        )
+        plugin._rule_store.save_current(
+            "frc_rules",
+            b"%PDF-1.4 frc22",
+            "# FRC 2026 Game Manual\nG401 Bumper zone protection rules updated in TU22.",
+            frc_m22,
+            keep_previous=False,
+        )
+        plugin._rule_store.save_tu_archive(
+            "frc_rules",
+            "TU21",
+            pdf_url="https://firstfrc.blob.core.windows.net/frc2026/Manual/TeamUpdates/TeamUpdate21.pdf",
+            markdown="Team Update 21\nApril 14, 2026\nGeneral\nN/A\nGame Manual\nN/A",
+        )
+        plugin._rule_store.save_tu_archive(
+            "frc_rules",
+            "TU22",
+            pdf_url="https://firstfrc.blob.core.windows.net/frc2026/Manual/TeamUpdates/TeamUpdate22.pdf",
+            markdown="Team Update 22\nG401 Clarified bumper inspection tolerance for championship events.",
+        )
+
         await plugin.store.upsert_subscription(
             umo="lark:GroupMessage:oc_demo0001test99990000111122223333",
             source_type="ftc_rules",
@@ -559,9 +692,33 @@ async def _run_server(args: argparse.Namespace) -> None:
         html = html.replace("</head>", inject + "\n</head>", 1)
         return web.Response(text=html, content_type="text/html")
 
+    async def handle_poll(req: web.Request) -> web.Response:
+        body = await req.json()
+        umo = str(body.get("umo") or "").strip() or None
+        source_key = str(body.get("source_key") or "").strip() or None
+        force_fetch = bool(body.get("force_fetch", False))
+        channel = str(body.get("channel") or "feishu").strip().lower()
+        async with im_lock:
+            ctx.active_channel = channel
+            ctx.sent_cards.clear()
+            ctx.sent_texts.clear()
+            stats = await plugin.poll_once(umo=umo, source_key=source_key, force_fetch=force_fetch)
+            cards_copy = list(ctx.sent_cards)
+            texts_copy = list(ctx.sent_texts)
+        public_stats = plugin._public_stats(stats)
+        return web.json_response({
+            "ok": True,
+            "force_fetch": force_fetch,
+            "channel": channel,
+            "stats": public_stats,
+            "sent_cards": cards_copy,
+            "sent_texts": texts_copy,
+        })
+
     app = web.Application()
     app.router.add_get("/__verify/health", handle_health)
     app.router.add_post("/__verify/im", handle_im)
+    app.router.add_post("/__verify/poll", handle_poll)
     app.router.add_route("*", f"/api/plugin/{PLUGIN_NAME}/{{endpoint:.*}}", handle_api)
     app.router.add_get("/", handle_index)
     app.router.add_static("/assets", CONSOLE_DIR / "assets")
@@ -643,8 +800,12 @@ def cmd_launch(args: argparse.Namespace) -> int:
         cmd.append("--seed")
     if args.live_fetch:
         cmd.append("--live-fetch")
+    if args.quiet_all_day:
+        cmd.append("--quiet-all-day")
+    if args.no_seed_first:
+        cmd.append("--no-seed-first")
 
-    popen_kwargs: dict[str, Any] = {}
+    popen_kwargs: dict[str, Any] = {"cwd": str(run_dir)}
     if os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     else:
@@ -782,6 +943,25 @@ def cmd_api(args: argparse.Namespace) -> int:
     return 0 if 200 <= status < 300 else 1
 
 
+def cmd_poll(args: argparse.Namespace) -> int:
+    info = _load_instance(args.run_id)
+    status, data = _http_json(
+        "POST",
+        f"{info['url']}/__verify/poll",
+        {
+            "umo": args.umo or "",
+            "source_key": args.source_key or "",
+            "force_fetch": bool(args.force),
+            "channel": args.channel,
+        },
+        timeout=90.0,
+    )
+    out = {"http_status": status, **(data if isinstance(data, dict) else {"body": data})}
+    _save_json(args.save_evidence, out, run_id=args.run_id)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if status == 200 and out.get("ok") else 1
+
+
 def cmd_db(args: argparse.Namespace) -> int:
     info = _load_instance(args.run_id)
     pdir = Path(info["data_dir"]) / "plugin_data" / PLUGIN_NAME
@@ -816,6 +996,7 @@ def cmd_db(args: argparse.Namespace) -> int:
             "diffs": sorted(p.name for p in (kd / "diffs").glob("*.json")) if (kd / "diffs").is_dir() else [],
             "history": sorted(p.name for p in (kd / "history").glob("*.md")) if (kd / "history").is_dir() else [],
             "tu_archive": sorted(p.name for p in (kd / "tu_archive").glob("*.json")) if (kd / "tu_archive").is_dir() else [],
+            "seasons": sorted(p.name for p in (kd / "seasons").iterdir() if p.is_dir()) if (kd / "seasons").is_dir() else [],
         }
 
     out = {"run_id": args.run_id, "counts": counts, "subscriptions": subs, "rule_versions": rules}
@@ -885,6 +1066,8 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--port", type=int, default=0)
         s.add_argument("--seed", action="store_true")
         s.add_argument("--live-fetch", action="store_true")
+        s.add_argument("--quiet-all-day", action="store_true")
+        s.add_argument("--no-seed-first", action="store_true")
         if name == "launch":
             s.add_argument("--background", action="store_true")
 
@@ -907,6 +1090,14 @@ def build_parser() -> argparse.ArgumentParser:
     s_api.add_argument("--json", dest="json_body", default=None)
     s_api.add_argument("--query", default=None)
     s_api.add_argument("--save-evidence", default=None)
+
+    s_poll = sub.add_parser("poll")
+    s_poll.add_argument("--run-id", required=True)
+    s_poll.add_argument("--umo", default="")
+    s_poll.add_argument("--source-key", default="")
+    s_poll.add_argument("--force", action="store_true")
+    s_poll.add_argument("--channel", choices=("feishu", "plain"), default="feishu")
+    s_poll.add_argument("--save-evidence", default=None)
 
     s_db = sub.add_parser("db")
     s_db.add_argument("--run-id", required=True)
@@ -934,6 +1125,8 @@ def main() -> int:
         return cmd_im(args)
     if args.cmd == "api":
         return cmd_api(args)
+    if args.cmd == "poll":
+        return cmd_poll(args)
     if args.cmd == "db":
         return cmd_db(args)
     if args.cmd == "cleanup":

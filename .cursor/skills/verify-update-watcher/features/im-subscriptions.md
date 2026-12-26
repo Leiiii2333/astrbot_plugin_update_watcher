@@ -6,6 +6,8 @@ IM subscription commands let admins add, inspect, force-check, toggle LLM summar
 
 - `sub-add-rss` adds an RSS subscription with `--include`, `--exclude`, and `--interval` flags.
 - `sub-add-github` normalizes `owner/repo` shorthand into a `github_releases` subscription.
+- `sub-add-json-feed` adds a `json_feed` subscription with keyword filters.
+- `sub-add-webpage` adds a `webpage` subscription with `--selector=<CSS>` validation.
 - `sub-reject-legacy` rejects removed `ftc_gm` source type with usage guidance.
 - `sub-list` displays enabled/disabled state, summary toggle, baseline status, filters, and breaker state.
 - `sub-check-and-summary` forces a poll via `/watch_check` and toggles LLM summaries via `/watch_summary off|on`.
@@ -25,6 +27,7 @@ Preconditions:
 
 - **Add filtered RSS subscription.** Run `& $PY $CTL im --run-id $RUN --role admin --channel feishu --umo $UMO -- "/watch_add rss https://ftc-community.firstinspires.org/latest.rss FTC论坛 --include=G101,rules --exclude=spam --interval=45"`. Reply confirms `已添加订阅 #2：FTC论坛`.
 - **Add GitHub Releases shorthand.** Run `& $PY $CTL im --run-id $RUN --role admin --channel feishu --umo $UMO -- "/watch_add github_releases FIRST-Tech-Challenge/FtcRobotController FTC_SDK"`. Reply confirms normalized URL `https://github.com/FIRST-Tech-Challenge/FtcRobotController/releases`.
+- **Add JSON Feed and Webpage (CSS selector).** Run `& $PY $CTL im --run-id $RUN --role admin --channel feishu --umo $UMO -- "/watch_add json_feed https://www.jsonfeed.org/feed.json JSONFeed示例 --include=G101"` and `& $PY $CTL im --run-id $RUN --role admin --channel feishu --umo $UMO -- "/watch_add webpage https://ftc-resources.firstinspires.org/ftc/game FTC官网 --selector=main"`. Replies confirm `类型：json_feed` and `类型：webpage`.
 - **Reject legacy `ftc_gm`.** Run `& $PY $CTL im --run-id $RUN --role admin --channel feishu --umo $UMO -- "/watch_add ftc_gm"`. Reply shows `用法：` and does not insert any row.
 - **Verify via `/watch_list` and `db`.** Run `& $PY $CTL im --run-id $RUN --role member --channel feishu --umo $UMO -- "/watch_list"` and `& $PY $CTL db --run-id $RUN`. Both list the new subscriptions with `白名单:G101,rules`, `黑名单:spam`, and `间隔 45m`.
 - **Toggle summary and delete.** Run `& $PY $CTL im --run-id $RUN --role admin --channel feishu --umo $UMO -- "/watch_summary off"` then `& $PY $CTL im --run-id $RUN --role admin --channel feishu --umo $UMO -- "/watch_del FTC论坛"`. Second `/watch_list` shows `FTC论坛` removed and remaining subs with `摘要：关`.
