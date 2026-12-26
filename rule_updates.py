@@ -169,6 +169,9 @@ def extract_rule_ids(text: str, *, limit: int = 120) -> list[str]:
     return found
 
 
+CURRENT_META_FILENAME = "current.json"
+
+
 class RuleVersionStore:
     """Filesystem store keeping current/previous raw copies plus long-term Markdown history, diffs, and TU archives."""
 

@@ -7,11 +7,61 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import aiosqlite
 
 from .fetchers import parse_github_repo
+
+TABLE_SUBSCRIPTIONS = "subscriptions"
+TABLE_SOURCE_FETCH_STATE = "source_fetch_state"
+TABLE_SEEN_ITEMS = "seen_items"
+TABLE_SUB_DELIVERED = "sub_delivered"
+TABLE_DELIVERY_STATE = "delivery_state"
+TABLE_SOURCE_SNAPSHOTS = "source_snapshots"
+TABLE_QUIET_QUEUE = "quiet_queue"
+REQUIRED_TABLES: frozenset[str] = frozenset({
+    TABLE_SUBSCRIPTIONS,
+    TABLE_SEEN_ITEMS,
+    TABLE_SUB_DELIVERED,
+    TABLE_DELIVERY_STATE,
+    TABLE_QUIET_QUEUE,
+})
+
+
+class QuietQueueRow(TypedDict):
+    id: int
+    sub_id: int
+    source_key: str
+    item_id: str
+    payload: dict[str, Any]
+    queued_at: float
+
+
+class DeliveryStateRow(TypedDict):
+    target_key: str
+    consecutive_failures: int
+    backoff_until: float
+    tripped: int
+    warning_sent: int
+    last_error: str
+    last_failure_at: float | None
+    last_success_at: float | None
+    updated_at: float
+
+
+class DeliveryHistoryRow(TypedDict):
+    delivered_at: float
+    sub_id: int
+    item_id: str
+    umo: str
+    sub_name: str
+    source_type: str
+    source_key: str
+    title: str | None
+    url: str | None
+    version: str | None
+    published_at: str | None
 
 SUPPORTED_SOURCE_TYPES: tuple[str, ...] = (
     "ftc_rules",
@@ -620,7 +670,7 @@ class WatcherStore:
         )
         return (await cur.fetchone()) is not None
 
-    async def list_quiet_queue(self, sub_id: int | None = None) -> list[dict[str, Any]]:
+    async def list_quiet_queue(self, sub_id: int | None = None) -> list[QuietQueueRow]:
         conn = self._require_conn()
         if sub_id is None:
             cur = await conn.execute("SELECT * FROM quiet_queue ORDER BY queued_at ASC, id ASC")
@@ -630,20 +680,20 @@ class WatcherStore:
                 (int(sub_id),),
             )
         rows = await cur.fetchall()
-        result: list[dict[str, Any]] = []
+        result: list[QuietQueueRow] = []
         for row in rows:
             try:
                 payload = json.loads(str(row["payload_json"] or "{}"))
             except ValueError:
                 payload = {}
-            result.append({
-                "id": int(row["id"]),
-                "sub_id": int(row["sub_id"]),
-                "source_key": str(row["source_key"]),
-                "item_id": str(row["item_id"]),
-                "payload": payload if isinstance(payload, dict) else {},
-                "queued_at": float(row["queued_at"]),
-            })
+            result.append(QuietQueueRow(
+                id=int(row["id"]),
+                sub_id=int(row["sub_id"]),
+                source_key=str(row["source_key"]),
+                item_id=str(row["item_id"]),
+                payload=payload if isinstance(payload, dict) else {},
+                queued_at=float(row["queued_at"]),
+            ))
         return result
 
     async def delete_quiet_items(self, sub_id: int, item_ids: list[str]) -> int:
@@ -666,13 +716,27 @@ class WatcherStore:
 
     # ---- History & delivery state ----
 
-    async def list_delivery_states(self) -> list[dict[str, Any]]:
+    async def list_delivery_states(self) -> list[DeliveryStateRow]:
         """Return all per-target circuit breaker rows for the management console."""
         conn = self._require_conn()
         cur = await conn.execute("SELECT * FROM delivery_state ORDER BY updated_at DESC")
-        return [dict(row) for row in await cur.fetchall()]
+        rows = await cur.fetchall()
+        return [
+            DeliveryStateRow(
+                target_key=str(r["target_key"]),
+                consecutive_failures=int(r["consecutive_failures"]),
+                backoff_until=float(r["backoff_until"]),
+                tripped=int(r["tripped"]),
+                warning_sent=int(r["warning_sent"]),
+                last_error=str(r["last_error"] or ""),
+                last_failure_at=float(r["last_failure_at"]) if r["last_failure_at"] is not None else None,
+                last_success_at=float(r["last_success_at"]) if r["last_success_at"] is not None else None,
+                updated_at=float(r["updated_at"]),
+            )
+            for r in rows
+        ]
 
-    async def list_delivery_history(self, limit: int = 50) -> list[dict[str, Any]]:
+    async def list_delivery_history(self, limit: int = 50) -> list[DeliveryHistoryRow]:
         """Return recent delivered items joined with subscription/item metadata."""
         conn = self._require_conn()
         rows = await (await conn.execute(
@@ -688,7 +752,22 @@ class WatcherStore:
             """,
             (max(1, min(int(limit), 200)),),
         )).fetchall()
-        return [dict(row) for row in rows]
+        return [
+            DeliveryHistoryRow(
+                delivered_at=float(r["delivered_at"]),
+                sub_id=int(r["sub_id"]),
+                item_id=str(r["item_id"]),
+                umo=str(r["umo"]),
+                sub_name=str(r["sub_name"]),
+                source_type=str(r["source_type"]),
+                source_key=str(r["source_key"]),
+                title=str(r["title"]) if r["title"] is not None else None,
+                url=str(r["url"]) if r["url"] is not None else None,
+                version=str(r["version"]) if r["version"] is not None else None,
+                published_at=str(r["published_at"]) if r["published_at"] is not None else None,
+            )
+            for r in rows
+        ]
 
     async def set_summary_enabled(self, umo: str, enabled: bool) -> int:
         """Set ``summary_enabled`` for all subscriptions in a UMO. Returns updated count."""

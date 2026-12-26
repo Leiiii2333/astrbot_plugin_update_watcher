@@ -29,6 +29,23 @@ from urllib.request import Request, urlopen
 
 PLUGIN_DIR = Path(__file__).resolve().parents[4]
 APP_DIR = PLUGIN_DIR.parents[2]
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+from data.plugins.astrbot_plugin_update_watcher.rule_updates import (  # noqa: E402
+    CURRENT_META_FILENAME,
+    FRC_RULES_KEY,
+    FTC_RULES_KEY,
+)
+from data.plugins.astrbot_plugin_update_watcher.store import (  # noqa: E402
+    REQUIRED_TABLES,
+    TABLE_DELIVERY_STATE,
+    TABLE_QUIET_QUEUE,
+    TABLE_SEEN_ITEMS,
+    TABLE_SUB_DELIVERED,
+    TABLE_SUBSCRIPTIONS,
+)
+
 CONSOLE_DIR = PLUGIN_DIR / "views" / "console"
 PLUGIN_NAME = "astrbot_plugin_update_watcher"
 RUN_ROOT = Path(os.environ.get("WATCHER_VERIFY_RUN_ROOT") or (PLUGIN_DIR / ".scratch" / ".verify-runs"))
@@ -698,14 +715,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         checks["console_index_ok"] = False
 
     db_path = Path(info["data_dir"]) / "plugin_data" / PLUGIN_NAME / "watcher.db"
-    required_tables = {"subscriptions", "seen_items", "sub_delivered", "delivery_state", "quiet_queue"}
     if db_path.is_file():
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         finally:
             conn.close()
-        missing = sorted(required_tables - tables)
+        missing = sorted(REQUIRED_TABLES - tables)
         checks["db_tables_ok"] = not missing
         checks["db_missing_tables"] = missing
     else:
@@ -774,25 +790,25 @@ def cmd_db(args: argparse.Namespace) -> int:
     conn.row_factory = sqlite3.Row
     try:
         subs = []
-        for r in conn.execute("SELECT id, umo, source_key, source_type, name, enabled, summary_enabled, baseline_seeded, include_keywords, exclude_keywords, poll_interval_minutes FROM subscriptions ORDER BY id").fetchall():
+        for r in conn.execute(f"SELECT id, umo, source_key, source_type, name, enabled, summary_enabled, baseline_seeded, include_keywords, exclude_keywords, poll_interval_minutes FROM {TABLE_SUBSCRIPTIONS} ORDER BY id").fetchall():
             d = dict(r)
             d["umo_masked"] = _mask_ids(str(d.pop("umo") or ""))
             subs.append(d)
         counts = {
-            "subscriptions": len(subs),
-            "seen_items": conn.execute("SELECT COUNT(*) FROM seen_items").fetchone()[0],
-            "sub_delivered": conn.execute("SELECT COUNT(*) FROM sub_delivered").fetchone()[0],
-            "delivery_state": conn.execute("SELECT COUNT(*) FROM delivery_state").fetchone()[0],
-            "quiet_queue": conn.execute("SELECT COUNT(*) FROM quiet_queue").fetchone()[0],
+            TABLE_SUBSCRIPTIONS: len(subs),
+            TABLE_SEEN_ITEMS: conn.execute(f"SELECT COUNT(*) FROM {TABLE_SEEN_ITEMS}").fetchone()[0],
+            TABLE_SUB_DELIVERED: conn.execute(f"SELECT COUNT(*) FROM {TABLE_SUB_DELIVERED}").fetchone()[0],
+            TABLE_DELIVERY_STATE: conn.execute(f"SELECT COUNT(*) FROM {TABLE_DELIVERY_STATE}").fetchone()[0],
+            TABLE_QUIET_QUEUE: conn.execute(f"SELECT COUNT(*) FROM {TABLE_QUIET_QUEUE}").fetchone()[0],
         }
     finally:
         conn.close()
 
     rules: dict[str, Any] = {}
     rv_root = pdir / "rule_versions"
-    for key in ("ftc_rules", "frc_rules"):
+    for key in (FTC_RULES_KEY, FRC_RULES_KEY):
         kd = rv_root / key
-        cur_meta = kd / "current.json"
+        cur_meta = kd / CURRENT_META_FILENAME
         meta_obj = json.loads(cur_meta.read_text(encoding="utf-8")) if cur_meta.is_file() else None
         rules[key] = {
             "current_version": meta_obj.get("version") if meta_obj else "",

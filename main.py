@@ -69,6 +69,7 @@ from .rule_updates import (
 )
 from .store import (
     SUPPORTED_SOURCE_TYPES,
+    QuietQueueRow,
     Subscription,
     WatcherStore,
     normalize_keywords,
@@ -1361,7 +1362,7 @@ class UpdateWatcherPlugin(Star):
         queued = await self.store.list_quiet_queue()
         if not queued:
             return
-        by_sub: dict[int, list[dict[str, Any]]] = {}
+        by_sub: dict[int, list[QuietQueueRow]] = {}
         for row in queued:
             by_sub.setdefault(row["sub_id"], []).append(row)
 
