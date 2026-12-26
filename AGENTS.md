@@ -18,7 +18,7 @@ Run `scripts/check.ps1` (runs `ruff`, `basedpyright`, `scripts/lint_guardrails.p
 | No `> $null` redirection in `.ps1` (use `\| Out-Null`) | `scripts/lint_guardrails.py` |
 | Keep pytest temp dirs out of repo root (avoid ACL-locked `tmp*`) | `pyproject.toml` (`--basetemp=.scratch/pytest-tmp`) |
 | Cover real PDF footer noise, `304` `update_current_meta`, real `/watch_probe`, and Feishu 3-tag header limit | `tests/test_update_watcher.py` (`scripts/check.ps1`) |
-| Judgment calls before phone deploy: verify external scopes/URLs live instead of assuming, and inspect diff for untested branches | Human / diff-review pass (see `astrbot-ops/docs/phone-gotchas.md`) |
+| Judgment calls before production deploy: verify external scopes/URLs live instead of assuming, and inspect diff for untested branches | Human / diff-review pass |
 
 ## Agent skills
 

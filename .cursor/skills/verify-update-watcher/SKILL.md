@@ -98,7 +98,7 @@ Trigger a real `plugin.poll_once()` cycle (without `--force` to test scheduled p
 
 ### 4. Live Feishu Test Group Surface
 
-To verify real Feishu Open Platform Card 2.0 rendering and phone-side network reachability (closing the mock `lark_api` stand-in gap), follow [features/live-feishu-test-group.md](features/live-feishu-test-group.md) against the standalone `机器人测试群` window with explicit user permission.
+To verify real Feishu Open Platform Card 2.0 rendering and target-host network reachability (closing the mock `lark_api` stand-in gap), follow [features/live-feishu-test-group.md](features/live-feishu-test-group.md) against a dedicated non-production Feishu test group with explicit user permission.
 
 ## Evidence
 
@@ -136,4 +136,4 @@ Tear down ONLY the exact instance started by this run:
 The local verification harness runs the real `UpdateWatcherPlugin`, real AstrBot `star_handlers_registry`, real `WatcherStore` / `RuleVersionStore`, and real offline `views/console/` bundle, with these documented stand-in boundaries:
 1. **Feishu transport (`--channel feishu`):** captures exact Card 2.0 JSON via a mock `lark_api` (`cardkit.v1.card.acreate` + `im.v1.message.acreate`) instead of calling Feishu Open Platform over the internet. Real Feishu group rendering and app permissions (`im:message`, CardKit scopes) remain unverified until run against the live bot in a Feishu group.
 2. **Stub fetcher (default without `--live-fetch`):** substitutes `UpdateFetcher` and `llm_generate` for deterministic offline repeatability. Use `--live-fetch` for real FIRST / Discourse / GitHub HTTP verification.
-3. **Host OS & runtime:** runs on Windows desktop Python 3.12 (`astrbot-dev/app/.venv`), whereas production runs on Android Termux/proot Debian (`QV720D4U54`). Startup under real AstrBot WebUI auth middleware and phone proxy/network routing are outside this local stand-in.
+3. **Host OS & runtime:** runs on local dev Python 3.12 (`astrbot-dev/app/.venv`), whereas production may run on Linux / Android Termux/proot or Docker hosts. Startup under real AstrBot WebUI auth middleware and host proxy/network routing are outside this local stand-in.
