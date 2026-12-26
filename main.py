@@ -2767,11 +2767,11 @@ class UpdateWatcherPlugin(Star):
             count = await self.store.reset_delivery_state(event.unified_msg_origin)
             yield event.plain_result(f"已重置当前会话的投递熔断状态（清理 {count} 条记录）。")
 
-    async def _find_subscription_in_chat(self, umo: str, identifier: str) -> Subscription | None:
+    @staticmethod
+    def _match_subscription_in_list(subs: list[Subscription], identifier: str) -> Subscription | None:
         ident = (identifier or "").strip()
         if not ident:
             return None
-        subs = await self.store.list_subscriptions(umo=umo)
         num_str = ident.lstrip("#")
         if num_str.isdigit():
             wanted_id = int(num_str)
@@ -2786,6 +2786,23 @@ class UpdateWatcherPlugin(Star):
             if low in (s.name or "").lower() or low in s.source_key.lower():
                 return s
         return None
+
+    async def _find_subscription_in_chat(
+        self,
+        umo: str,
+        identifier: str,
+        *,
+        allow_cross_chat: bool = False,
+    ) -> Subscription | None:
+        ident = (identifier or "").strip()
+        if not ident:
+            return None
+        local_subs = await self.store.list_subscriptions(umo=umo)
+        hit = self._match_subscription_in_list(local_subs, ident)
+        if hit is not None or not allow_cross_chat:
+            return hit
+        all_subs = await self.store.list_subscriptions()
+        return self._match_subscription_in_list(all_subs, ident)
 
     async def _send_card_or_text_diagnostic(
         self,
@@ -2915,7 +2932,7 @@ class UpdateWatcherPlugin(Star):
         elif low in ("frc", "frc_rules"):
             target_rule_key = FRC_RULES_KEY
         else:
-            target_sub = await self._find_subscription_in_chat(umo, arg)
+            target_sub = await self._find_subscription_in_chat(umo, arg, allow_cross_chat=True)
             if target_sub is None:
                 yield event.plain_result(
                     f"未找到匹配的订阅 `{arg}`。\n"
@@ -3091,8 +3108,9 @@ class UpdateWatcherPlugin(Star):
         ok, channel = await self._send_card_or_text_diagnostic(umo, card=card, text=text)
         ai_tag = "AI 摘要" if summary.used_llm else ("本地原文摘录（AI 降级）" if summary.ai_attempted else "原文摘录")
         if ok:
+            cross_note = "（跨群预览，仅发至本群）" if target_sub.umo != umo else ""
             yield event.plain_result(
-                f"测试推送已发送：#{target_sub.id} {target_sub.name}（最新条目：{item.title[:60]}）\n"
+                f"测试推送已发送：#{target_sub.id} {target_sub.name}{cross_note}（最新条目：{item.title[:60]}）\n"
                 f"通道：{channel} | 摘要：{ai_tag} | 说明：未写入基线、已读或投递历史。"
             )
         else:
@@ -3115,7 +3133,7 @@ class UpdateWatcherPlugin(Star):
 
         t0 = time.perf_counter()
         rule_key = _normalize_rule_source_arg(arg)
-        sub = None if rule_key else await self._find_subscription_in_chat(umo, arg)
+        sub = None if rule_key else await self._find_subscription_in_chat(umo, arg, allow_cross_chat=True)
         if sub is not None and sub.source_type in RULE_SOURCE_KEYS:
             rule_key = sub.source_type
 
@@ -3158,8 +3176,9 @@ class UpdateWatcherPlugin(Star):
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             matched = [it for it in result.items if _matches_keywords(it, sub.include_keywords, sub.exclude_keywords)]
             dropped = len(result.items) - len(matched)
+            cross_note = " · 跨群" if sub.umo != umo else ""
             lines = [
-                f"【只读探测 · #{sub.id} {sub.name}】耗时 {elapsed_ms} ms",
+                f"【只读探测 · #{sub.id} {sub.name}{cross_note}】耗时 {elapsed_ms} ms",
                 f"- 类型：{sub.source_type} | HTTP：{result.status_code} | 解析条目：{len(result.items)} 条",
             ]
             if sub.include_keywords or sub.exclude_keywords:
