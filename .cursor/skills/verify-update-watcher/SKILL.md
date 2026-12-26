@@ -14,8 +14,8 @@ Read [features/README.md](features/README.md) before driving a feature. Every fe
 Start a fresh isolated verification instance from an empty disposable data directory (runs `plugin.initialize()` SQLite migrations automatically; pass `--seed` to seed baseline FTC HTML `TU14 → TU15` diff, `TU14` archive, and one FTC subscription):
 
 ```powershell
-$PY = "C:\Users\Minec\Documents\AgentWS\astrbot-workspace\astrbot-dev\app\.venv\Scripts\python.exe"
-$CTL = "C:\Users\Minec\Documents\AgentWS\astrbot-workspace\astrbot-dev\app\data\plugins\astrbot_plugin_update_watcher\.cursor\skills\verify-update-watcher\scripts\control_watcher.py"
+$PY = "..\..\..\.venv\Scripts\python.exe"
+$CTL = ".cursor\skills\verify-update-watcher\scripts\control_watcher.py"
 $RUN = "verify-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
 
 & $PY $CTL launch --run-id $RUN --seed --background
