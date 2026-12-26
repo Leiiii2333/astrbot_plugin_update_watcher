@@ -567,6 +567,7 @@ class UpdateWatcherPlugin(Star):
                 "history_count": len(self._rule_store.list_history_versions(spec.key)),
                 "tu_archive_count": len(self._rule_store.list_tu_archives(spec.key)),
                 "diff_count": len(self._rule_store.list_diffs(spec.key)),
+                "seasons": self._rule_store.list_seasons(spec.key),
                 "last_checked_at": state.get("last_checked_at"),
                 "last_error": state.get("last_error", ""),
             })
@@ -1774,6 +1775,7 @@ class UpdateWatcherPlugin(Star):
             (f"/{PLUGIN_NAME}/rule_timeline", self.api_rule_timeline, ["GET"], "规则版本时间线与规则号搜索"),
             (f"/{PLUGIN_NAME}/rule_backfill", self.api_rule_backfill, ["POST"], "回溯往期 Team Update PDF"),
             (f"/{PLUGIN_NAME}/rule_analyze_tu", self.api_rule_analyze_tu, ["POST"], "按需 AI 分析单期归档 TU"),
+            (f"/{PLUGIN_NAME}/rule_season_delete", self.api_rule_season_delete, ["POST"], "删除已归档旧赛季"),
         ]
         for route, handler, methods, desc in routes:
             try:
@@ -2088,30 +2090,76 @@ class UpdateWatcherPlugin(Star):
         query_map = getattr(request, "query", None) or {}
         key = str(query_map.get("source_key", FTC_RULES_KEY) or FTC_RULES_KEY).strip()
         filename = str(query_map.get("filename", "") or "").strip()
+        season = str(query_map.get("season", "") or "").strip()
         if key not in RULE_SOURCE_KEYS:
             return error_response("source_key 必须是 ftc_rules 或 frc_rules", status_code=400)
-        latest = self._rule_store.get_latest_diff_markdown(key, filename=filename)
-        if latest is None:
-            return json_response({"ok": True, "found": False, "markdown": "", "filename": ""})
-        return json_response({"ok": True, "found": True, **latest})
+        latest = self._rule_store.get_latest_diff_markdown(key, filename=filename, season=season)
+        if latest is not None:
+            return json_response({"ok": True, "found": True, "mode": "diff", **latest})
+        # Fallback: when joined mid-season with no full-manual diff yet, surface the latest archived official TU.
+        if not filename:
+            archives = self._rule_store.list_tu_archives(key, season=season)
+            if archives:
+                newest = archives[0]
+                ver = str(newest.get("version") or "")
+                full = self._rule_store.get_tu_archive(key, ver, season=season) or newest
+                ai_sum = str(full.get("ai_summary") or "").strip()
+                raw_md = str(full.get("markdown") or full.get("excerpt") or "").strip()
+                pdf_url = str(full.get("pdf_url") or "")
+                sections = [f"# {self._get_rule_spec(key).label} · {ver} 官方 Team Update"]
+                if pdf_url:
+                    sections.append(f"官方原文：{pdf_url}")
+                if ai_sum:
+                    sections.append("## AI 变更摘要\n" + ai_sum)
+                if raw_md:
+                    sections.append("## 官方 TU 原文\n" + raw_md)
+                return json_response({
+                    "ok": True,
+                    "found": True,
+                    "mode": "official_tu",
+                    "version": ver,
+                    "pdf_url": pdf_url,
+                    "filename": f"{ver} 官方 Team Update",
+                    "markdown": "\n\n".join(sections),
+                })
+        return json_response({"ok": True, "found": False, "markdown": "", "filename": ""})
 
     async def api_rule_timeline(self):
         query_map = getattr(request, "query", None) or {}
         key = str(query_map.get("source_key", FTC_RULES_KEY) or FTC_RULES_KEY).strip()
         q = str(query_map.get("query", "") or "").strip()
+        season = str(query_map.get("season", "") or "").strip()
         if key not in RULE_SOURCE_KEYS:
             return error_response("source_key 必须是 ftc_rules 或 frc_rules", status_code=400)
-        timeline = self._rule_store.get_timeline(key)
-        history_versions = self._rule_store.list_history_versions(key)
-        hits = self._rule_store.search_rule_history(key, q) if q else []
+        timeline = self._rule_store.get_timeline(key, season=season)
+        history_versions = self._rule_store.list_history_versions(key, season=season)
+        hits = self._rule_store.search_rule_history(key, q, season=season) if q else []
+        seasons = self._rule_store.list_seasons(key)
         return json_response({
             "ok": True,
             "source_key": key,
+            "season": season,
+            "seasons": seasons,
             "timeline": timeline,
             "history_versions": history_versions,
             "query": q,
             "hits": hits,
         })
+
+    async def api_rule_season_delete(self):
+        payload = await request.json(default={})
+        if not isinstance(payload, dict):
+            return error_response("请求体必须是 JSON 对象", status_code=400)
+        key = str(payload.get("source_key") or "").strip()
+        season = str(payload.get("season") or "").strip()
+        if key not in RULE_SOURCE_KEYS:
+            return error_response("source_key 必须是 ftc_rules 或 frc_rules", status_code=400)
+        if not season:
+            return error_response("请指定要删除的旧赛季名称", status_code=400)
+        deleted = self._rule_store.delete_season(key, season)
+        if not deleted:
+            return error_response(f"未找到旧赛季归档：{season}", status_code=404)
+        return json_response({"ok": True, "source_key": key, "deleted_season": season})
 
     async def api_rule_backfill(self):
         payload = await request.json(default={})
@@ -2936,14 +2984,16 @@ class UpdateWatcherPlugin(Star):
         query: str = "",
         from_version: str = "",
         to_version: str = "",
+        season: str = "",
     ) -> str:
-        """查询本地保存的 FTC/FRC 规则版本演变时间线、单期 TU 完整原文、指定规则编号（如 G101/R101）历次修改，或对比任意两个版本（如 TU7 到 TU8、TU7 到 TU10）之间的累计变动。
+        """查询本地保存的 FTC/FRC 规则版本演变时间线、单期 TU 完整原文、指定规则编号（如 G101/R101）历次修改，或对比任意两个版本（如 TU7 到 TU8、TU7 到 TU10）之间的累计变动；也可指定已归档的旧赛季名称只读查阅。
 
         Args:
             source(string): "ftc" 或 "frc"。
             query(string): 可选。单期查询如 "TU08" 或 "TU8"（返回该期完整原文）；规则编号如 "G101"/"R101"（检索历次变动；与 from_version/to_version 同传时可限定只看该规则在区间内的变动）；留空返回版本时间线。
             from_version(string): 可选。跨版本对比的起始版本（如 "TU07"、"TU7"）。
             to_version(string): 可选。跨版本对比的目标版本（如 "TU10"、"TU8"、"latest"）。
+            season(string): 可选。留空查当前赛季；传入已归档旧赛季名（如 "BIOBUZZ"、"frc2027"）可查阅该旧赛季历史。
         """
         key = _normalize_rule_source_arg(source)
         if not key:
@@ -2951,6 +3001,7 @@ class UpdateWatcherPlugin(Star):
         q = (query or "").strip()
         fv = (from_version or "").strip()
         tv = (to_version or "").strip()
+        sn = (season or "").strip()
 
         # 1) Cross-version comparison (e.g. TU7 -> TU8 or TU7 -> TU10)
         if fv or tv:
@@ -2959,20 +3010,25 @@ class UpdateWatcherPlugin(Star):
                     {"ok": False, "error": "跨版本对比需同时提供 from_version 和 to_version（例如 from_version='TU07', to_version='TU10'）。"},
                     ensure_ascii=False,
                 )
-            res = self._rule_store.compare_versions(key, fv, tv, rule_filter=q)
+            res = self._rule_store.compare_versions(key, fv, tv, season=sn, rule_filter=q)
             return json.dumps(res, ensure_ascii=False, indent=2)
 
         # 2) Single TU full-text read (e.g. query="TU8" / "TU08")
         if q and re.fullmatch(r"(?:TU[-\s]*)?\d{1,3}", q, re.IGNORECASE):
-            single = self._rule_store.get_single_tu_detail(key, q)
+            single = self._rule_store.get_single_tu_detail(key, q, season=sn)
             if single is not None:
                 return json.dumps(single, ensure_ascii=False, indent=2)
 
         # 3) Rule ID or keyword search across diffs & archived TUs
         if q:
-            hits = self._rule_store.search_rule_history(key, q)
-            return json.dumps({"ok": True, "source_key": key, "query": q, "hits": hits[:15]}, ensure_ascii=False, indent=2)
+            hits = self._rule_store.search_rule_history(key, q, season=sn)
+            return json.dumps({"ok": True, "source_key": key, "season": sn or "current", "query": q, "hits": hits[:15]}, ensure_ascii=False, indent=2)
 
-        # 4) Default: version timeline
-        timeline = self._rule_store.get_timeline(key)
-        return json.dumps({"ok": True, "source_key": key, "timeline": timeline[:15]}, ensure_ascii=False, indent=2)
+        # 4) Default: version timeline + archived seasons list
+        timeline = self._rule_store.get_timeline(key, season=sn)
+        archived_seasons = [s["season"] for s in self._rule_store.list_seasons(key)]
+        return json.dumps(
+            {"ok": True, "source_key": key, "season": sn or "current", "archived_seasons": archived_seasons, "timeline": timeline[:15]},
+            ensure_ascii=False,
+            indent=2,
+        )

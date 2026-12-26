@@ -1645,6 +1645,46 @@ class V3FeaturesTest(BaseWatcherTest):
         self.assertEqual(instance._get_rule_spec("ftc_rules").page_url, custom_url)
         self.assertEqual(instance._get_rule_spec("frc_rules").page_url, rule_updates.FRC_MANUAL_PAGE_URL)
 
+    async def test_no_change_tu_detection_diff_fallback_and_old_season_browse_delete(self) -> None:
+        # 1) Official N/A TU detection (FRC TU20/TU21 real format)
+        self.assertTrue(rule_updates.is_empty_tu_markdown("Team Update 20 April 7, 2026\nTeam Update 20\nGeneral\nN/A\nGame Manual\nN/A"))
+        self.assertFalse(rule_updates.is_empty_tu_markdown("Team Update 22\nG403 Robots may not cross CENTER LINE."))
+
+        instance, _ = await self.build(FakeFetcher([]))
+        rs = instance._rule_store
+        rs.save_tu_archive("frc_rules", "TU20", pdf_url="https://ex/tu20.pdf", markdown="Team Update 20\nGeneral\nN/A\nGame Manual\nN/A")
+        rs.save_tu_archive("frc_rules", "TU22", pdf_url="https://ex/tu22.pdf", markdown="Team Update 22\nG403 Updated rule.", ai_summary="## 一句话重点\n- G403 禁止越线")
+
+        tl = rs.get_timeline("frc_rules")
+        by_ver = {e["version"]: e for e in tl}
+        self.assertTrue(by_ver["TU20"]["is_no_change"])
+        self.assertFalse(by_ver["TU22"]["is_no_change"])
+
+        # 2) api_rule_diff falls back to latest archived official TU when no full-manual diff exists
+        plugin_module.request.query = {"source_key": "frc_rules"}
+        resp = await instance.api_rule_diff()
+        body = json.loads(resp.body.decode("utf-8"))
+        self.assertTrue(body["found"])
+        self.assertEqual(body["mode"], "official_tu")
+        self.assertEqual(body["version"], "TU22")
+        self.assertIn("G403 禁止越线", body["markdown"])
+
+        # 3) Archived past season read-only query (API + LLM tool) and safe delete
+        rs.archive_season("frc_rules", "frc2026")
+        self.assertEqual(rs.list_tu_archives("frc_rules"), [])
+        seasons = rs.list_seasons("frc_rules")
+        self.assertEqual([s["season"] for s in seasons], ["frc2026"])
+
+        ev = FakeEvent("q")
+        old_res = json.loads(await instance.query_rule_history(ev, source="frc", query="TU22", season="frc2026"))
+        self.assertEqual(old_res["version"], "TU22")
+        self.assertEqual(old_res["season"], "frc2026")
+
+        plugin_module.request.payload = {"source_key": "frc_rules", "season": "frc2026"}
+        del_resp = await instance.api_rule_season_delete()
+        self.assertEqual(del_resp.status_code, 200)
+        self.assertEqual(rs.list_seasons("frc_rules"), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

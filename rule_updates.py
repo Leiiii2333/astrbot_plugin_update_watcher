@@ -199,6 +199,49 @@ def is_season_rollover(old_meta: RuleVersionMeta, new_meta: RuleVersionMeta) -> 
     return False, ""
 
 
+_NO_CHANGE_HEADER_RE = re.compile(
+    r"^(?:"
+    r"team\s*update\s*\d*.*|"
+    r"version\s*:\s*tu\s*\d+.*|"
+    r"general|"
+    r"game\s*manual|"
+    r"competition\s*manual|"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s*\d{4}"
+    r")$",
+    re.I,
+)
+_NO_CHANGE_TOKEN_RE = re.compile(r"^(?:n/?a|none|null|no\s+(?:changes?|updates?)|[-–—./:;•*]+)$", re.I)
+
+
+def is_empty_tu_markdown(text: str) -> bool:
+    """Return True when an official Team Update PDF only states N/A / no changes."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    if len(cleaned) > 420:
+        return False
+    meaningful: list[str] = []
+    for raw_line in cleaned.splitlines():
+        line = re.sub(r"^[#>*\-\s]+", "", raw_line).strip()
+        if not line:
+            continue
+        if _NO_CHANGE_HEADER_RE.match(line):
+            continue
+        val = re.sub(r"^(?:general|game\s*manual|competition\s*manual)\s*[:：\-]?\s*", "", line, flags=re.I).strip()
+        if not val or _NO_CHANGE_TOKEN_RE.match(val):
+            continue
+        stripped = re.sub(
+            r"\b(?:team\s*update\s*\d+|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s*\d{4}|general|game\s*manual|competition\s*manual|n/?a|none|no\s+(?:changes?|updates?))\b",
+            " ",
+            val,
+            flags=re.I,
+        )
+        stripped = re.sub(r"[\W_]+", "", stripped)
+        if stripped:
+            meaningful.append(stripped)
+    return not meaningful
+
+
 def extract_rule_ids(text: str, *, limit: int = 120) -> list[str]:
     """Extract unique sorted FTC/FRC rule IDs (e.g. G101, R101, E102, A203) from text."""
     seen: set[str] = set()
@@ -229,14 +272,25 @@ class RuleVersionStore:
     def _dir(self, source_key: str) -> Path:
         return self.root / _safe_part(source_key)
 
+    def _scope_dir(self, source_key: str, season: str = "") -> Path:
+        base = self._dir(source_key)
+        s = (season or "").strip()
+        if not s:
+            return base
+        seasons_root = (base / "seasons").resolve()
+        target = (seasons_root / _safe_part(s)).resolve()
+        if not target.is_relative_to(seasons_root):
+            return seasons_root / "_invalid"
+        return target
+
     def _file(self, source_key: str, slot: str, suffix: str) -> Path:
         return self._dir(source_key) / f"{slot}.{suffix}"
 
-    def _history_dir(self, source_key: str) -> Path:
-        return self._dir(source_key) / "history"
+    def _history_dir(self, source_key: str, season: str = "") -> Path:
+        return self._scope_dir(source_key, season) / "history"
 
-    def _tu_archive_dir(self, source_key: str) -> Path:
-        return self._dir(source_key) / "tu_archive"
+    def _tu_archive_dir(self, source_key: str, season: str = "") -> Path:
+        return self._scope_dir(source_key, season) / "tu_archive"
 
     def _read_meta(self, source_key: str, slot: str) -> RuleVersionMeta | None:
         meta_path = self._file(source_key, slot, "json")
@@ -322,8 +376,8 @@ class RuleVersionStore:
         )
         return md_path
 
-    def list_history_versions(self, source_key: str) -> list[dict[str, Any]]:
-        hist_dir = self._history_dir(source_key)
+    def list_history_versions(self, source_key: str, *, season: str = "") -> list[dict[str, Any]]:
+        hist_dir = self._history_dir(source_key, season)
         if not hist_dir.is_dir():
             return []
         rows: list[dict[str, Any]] = []
@@ -406,6 +460,39 @@ class RuleVersionStore:
         self._clear_slot(source_key, "pending")
         return dest
 
+    def list_seasons(self, source_key: str) -> list[dict[str, Any]]:
+        """List archived past seasons stored under ``seasons/``."""
+        seasons_root = self._dir(source_key) / "seasons"
+        if not seasons_root.is_dir():
+            return []
+        rows: list[dict[str, Any]] = []
+        for entry in sorted(seasons_root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            if not entry.is_dir():
+                continue
+            tu_cnt = len(list((entry / "tu_archive").glob("*.json"))) if (entry / "tu_archive").is_dir() else 0
+            diff_cnt = len(list((entry / "diffs").glob("*.json"))) if (entry / "diffs").is_dir() else 0
+            hist_cnt = len(list((entry / "history").glob("*.md"))) if (entry / "history").is_dir() else 0
+            rows.append({
+                "season": entry.name,
+                "tu_archive_count": tu_cnt,
+                "diff_count": diff_cnt,
+                "history_count": hist_cnt,
+                "archived_at": entry.stat().st_mtime,
+            })
+        return rows
+
+    def delete_season(self, source_key: str, season: str) -> bool:
+        """Delete one archived past season directory safely."""
+        s = (season or "").strip()
+        if not s:
+            return False
+        seasons_root = (self._dir(source_key) / "seasons").resolve()
+        target = self._scope_dir(source_key, s)
+        if not target.is_dir() or target == seasons_root or not target.is_relative_to(seasons_root):
+            return False
+        shutil.rmtree(target)
+        return True
+
     def save_diff(self, source_key: str, old_version: str, new_version: str, diff: dict[str, Any], report_md: str) -> dict[str, str]:
         diff_dir = self._dir(source_key) / "diffs"
         base = f"{_safe_part(old_version)}_to_{_safe_part(new_version)}"
@@ -439,9 +526,9 @@ class RuleVersionStore:
             return {"last_checked_at": None, "last_error": "", "last_status": None}
         return data if isinstance(data, dict) else {"last_checked_at": None, "last_error": "", "last_status": None}
 
-    def get_latest_diff_markdown(self, source_key: str, *, filename: str = "") -> dict[str, str] | None:
+    def get_latest_diff_markdown(self, source_key: str, *, filename: str = "", season: str = "") -> dict[str, str] | None:
         """Return the newest (or named) saved diff report for the console."""
-        diff_dir = self._dir(source_key) / "diffs"
+        diff_dir = self._scope_dir(source_key, season) / "diffs"
         if filename:
             safe = Path(filename).name
             target = diff_dir / safe
@@ -470,13 +557,13 @@ class RuleVersionStore:
 
     # ---- Historical TU PDF archive ----
 
-    def _tu_paths(self, source_key: str, tu_version: str) -> tuple[Path, Path]:
+    def _tu_paths(self, source_key: str, tu_version: str, *, season: str = "") -> tuple[Path, Path]:
         base = _safe_part(normalize_tu_label(tu_version))
-        tdir = self._tu_archive_dir(source_key)
+        tdir = self._tu_archive_dir(source_key, season)
         return tdir / f"{base}.json", tdir / f"{base}.md"
 
-    def has_tu_archive(self, source_key: str, tu_version: str) -> bool:
-        json_path, md_path = self._tu_paths(source_key, tu_version)
+    def has_tu_archive(self, source_key: str, tu_version: str, *, season: str = "") -> bool:
+        json_path, md_path = self._tu_paths(source_key, tu_version, season=season)
         return json_path.is_file() and md_path.is_file()
 
     def save_tu_archive(
@@ -510,8 +597,8 @@ class RuleVersionStore:
         _atomic_write(json_path, json.dumps(record, ensure_ascii=False, indent=1))
         return record
 
-    def get_tu_archive(self, source_key: str, tu_version: str) -> dict[str, Any] | None:
-        json_path, md_path = self._tu_paths(source_key, tu_version)
+    def get_tu_archive(self, source_key: str, tu_version: str, *, season: str = "") -> dict[str, Any] | None:
+        json_path, md_path = self._tu_paths(source_key, tu_version, season=season)
         if not json_path.is_file():
             return None
         try:
@@ -526,7 +613,7 @@ class RuleVersionStore:
                 markdown = md_path.read_text(encoding="utf-8")
             except OSError:
                 markdown = ""
-        return {**meta, "markdown": markdown}
+        return {**meta, "markdown": markdown, "is_no_change": is_empty_tu_markdown(markdown or str(meta.get("excerpt") or ""))}
 
     def update_tu_archive_summary(self, source_key: str, tu_version: str, summary: str, *, used_ai: bool = True) -> dict[str, Any] | None:
         existing = self.get_tu_archive(source_key, tu_version)
@@ -540,8 +627,8 @@ class RuleVersionStore:
         _atomic_write(json_path, json.dumps(record, ensure_ascii=False, indent=1))
         return record
 
-    def list_tu_archives(self, source_key: str) -> list[dict[str, Any]]:
-        tdir = self._tu_archive_dir(source_key)
+    def list_tu_archives(self, source_key: str, *, season: str = "") -> list[dict[str, Any]]:
+        tdir = self._tu_archive_dir(source_key, season)
         if not tdir.is_dir():
             return []
         rows: list[dict[str, Any]] = []
@@ -551,12 +638,20 @@ class RuleVersionStore:
             except (OSError, ValueError):
                 continue
             if isinstance(data, dict):
+                md_path = path.with_suffix(".md")
+                md_sample = ""
+                if md_path.is_file():
+                    try:
+                        md_sample = md_path.read_text(encoding="utf-8")[:500]
+                    except OSError:
+                        md_sample = ""
+                data["is_no_change"] = is_empty_tu_markdown(md_sample or str(data.get("excerpt") or ""))
                 rows.append(data)
         rows.sort(key=lambda r: _tu_sort_key(str(r.get("version") or "")), reverse=True)
         return rows
 
-    def list_diffs(self, source_key: str) -> list[dict[str, Any]]:
-        diff_dir = self._dir(source_key) / "diffs"
+    def list_diffs(self, source_key: str, *, season: str = "") -> list[dict[str, Any]]:
+        diff_dir = self._scope_dir(source_key, season) / "diffs"
         if not diff_dir.is_dir():
             return []
         rows: list[dict[str, Any]] = []
@@ -588,10 +683,10 @@ class RuleVersionStore:
         )
         return rows
 
-    def get_timeline(self, source_key: str) -> list[dict[str, Any]]:
+    def get_timeline(self, source_key: str, *, season: str = "") -> list[dict[str, Any]]:
         """Return unified TU evolution timeline combining manual diffs, TU PDF archives, and history versions."""
         entries: list[dict[str, Any]] = []
-        for d in self.list_diffs(source_key):
+        for d in self.list_diffs(source_key, season=season):
             entries.append({
                 "kind": "diff",
                 "version": d["new_version"],
@@ -606,7 +701,7 @@ class RuleVersionStore:
                     if isinstance(c, dict) and str(c.get("key") or "").startswith("rule:")
                 })[:20],
             })
-        for ar in self.list_tu_archives(source_key):
+        for ar in self.list_tu_archives(source_key, season=season):
             entries.append({
                 "kind": "tu_archive",
                 "version": str(ar.get("version") or ""),
@@ -617,6 +712,7 @@ class RuleVersionStore:
                 "ai_summary": str(ar.get("ai_summary") or ""),
                 "used_ai": bool(ar.get("used_ai")),
                 "from_combined": bool(ar.get("from_combined")),
+                "is_no_change": bool(ar.get("is_no_change")),
                 "excerpt": str(ar.get("excerpt") or ""),
                 "timestamp": float(ar.get("archived_at") or 0.0),
             })
@@ -626,7 +722,7 @@ class RuleVersionStore:
         )
         return entries
 
-    def search_rule_history(self, source_key: str, query: str) -> list[dict[str, Any]]:
+    def search_rule_history(self, source_key: str, query: str, *, season: str = "") -> list[dict[str, Any]]:
         """Search rule evolution across diffs and backfilled TU archives by rule ID or TU version."""
         q = (query or "").strip()
         if not q:
@@ -635,7 +731,7 @@ class RuleVersionStore:
         rule_pat = re.compile(rf"\b{re.escape(q_upper)}\b")
         hits: list[dict[str, Any]] = []
 
-        for d in self.list_diffs(source_key):
+        for d in self.list_diffs(source_key, season=season):
             ver_match = q_upper in str(d.get("new_version") or "").upper() or q_upper in str(d.get("old_version") or "").upper()
             for ch in d.get("changes") or []:
                 if not isinstance(ch, dict):
@@ -656,9 +752,9 @@ class RuleVersionStore:
                         "new": _excerpt(new_str, 400),
                     })
 
-        for ar in self.list_tu_archives(source_key):
+        for ar in self.list_tu_archives(source_key, season=season):
             ver = str(ar.get("version") or "")
-            full = self.get_tu_archive(source_key, ver)
+            full = self.get_tu_archive(source_key, ver, season=season)
             md = str((full or {}).get("markdown") or "")
             rule_ids = [str(r).upper() for r in (ar.get("rule_ids") or [])]
             if q_upper == ver.upper() or q_upper in rule_ids or rule_pat.search(md.upper()):
@@ -690,17 +786,17 @@ class RuleVersionStore:
         hits.sort(key=lambda h: _tu_sort_key(str(h.get("sort_version") or "")), reverse=True)
         return hits[:40]
 
-    def _resolve_version_token(self, source_key: str, raw: str) -> tuple[str, int | None]:
+    def _resolve_version_token(self, source_key: str, raw: str, *, season: str = "") -> tuple[str, int | None]:
         """Normalize 'TU7'/'7'/'TU07'/'latest'/'current' into (label, numeric_tu_or_None)."""
         token = (raw or "").strip()
         if not token:
             return "", None
         if token.lower() in ("latest", "current", "newest", "最新", "当前"):
-            cur = self.get_current(source_key)
+            cur = self.get_current(source_key) if not season else None
             if cur is not None:
                 token = cur[0].version
             else:
-                archives = self.list_tu_archives(source_key)
+                archives = self.list_tu_archives(source_key, season=season)
                 if archives:
                     token = str(archives[0].get("version") or "")
         m = re.fullmatch(r"(?:TU[-\s]*)?(\d{1,3})", token, re.IGNORECASE)
@@ -730,14 +826,14 @@ class RuleVersionStore:
         joined = "\n---\n".join(c for c in chunks if c)
         return joined[:max_chars]
 
-    def get_single_tu_detail(self, source_key: str, version: str, *, max_chars: int = 10000) -> dict[str, Any] | None:
+    def get_single_tu_detail(self, source_key: str, version: str, *, season: str = "", max_chars: int = 10000) -> dict[str, Any] | None:
         """Return full archived Team Update text + metadata + matching diff for one TU."""
-        label, _num = self._resolve_version_token(source_key, version)
+        label, _num = self._resolve_version_token(source_key, version, season=season)
         if not label:
             return None
-        ar = self.get_tu_archive(source_key, label)
-        diffs = [d for d in self.list_diffs(source_key) if str(d.get("new_version") or "").upper() == label.upper()]
-        hist_file = self._dir(source_key) / "history" / f"{_safe_part(label)}.md"
+        ar = self.get_tu_archive(source_key, label, season=season)
+        diffs = [d for d in self.list_diffs(source_key, season=season) if str(d.get("new_version") or "").upper() == label.upper()]
+        hist_file = self._history_dir(source_key, season) / f"{_safe_part(label)}.md"
         if ar is None and not diffs and not hist_file.is_file():
             return None
         md = str((ar or {}).get("markdown") or "").strip()
@@ -746,8 +842,10 @@ class RuleVersionStore:
             "ok": True,
             "mode": "single_tu",
             "source_key": source_key,
+            "season": season or "current",
             "version": label,
             "has_tu_archive": ar is not None,
+            "is_no_change": bool((ar or {}).get("is_no_change")),
             "pdf_url": str((ar or {}).get("pdf_url") or ""),
             "rule_ids": list((ar or {}).get("rule_ids") or [])[:40],
             "ai_summary": str((ar or {}).get("ai_summary") or ""),
@@ -772,12 +870,13 @@ class RuleVersionStore:
         from_version: str,
         to_version: str,
         *,
+        season: str = "",
         rule_filter: str = "",
         max_chars: int = 12000,
     ) -> dict[str, Any]:
         """Compare any two TU versions via full manual diff (if both saved) or cumulative TU archives (from, to]."""
-        from_label, from_num = self._resolve_version_token(source_key, from_version)
-        to_label, to_num = self._resolve_version_token(source_key, to_version)
+        from_label, from_num = self._resolve_version_token(source_key, from_version, season=season)
+        to_label, to_num = self._resolve_version_token(source_key, to_version, season=season)
         if not from_label or not to_label:
             return {"ok": False, "error": "请提供有效的 from_version 与 to_version（如 TU07 和 TU10）。"}
 
@@ -788,11 +887,12 @@ class RuleVersionStore:
             swapped = True
 
         if from_label.upper() == to_label.upper():
-            single = self.get_single_tu_detail(source_key, to_label, max_chars=max_chars)
+            single = self.get_single_tu_detail(source_key, to_label, season=season, max_chars=max_chars)
             if single is None:
                 return {
                     "ok": False,
                     "source_key": source_key,
+                    "season": season or "current",
                     "from_version": from_label,
                     "to_version": to_label,
                     "error": f"本地未找到 {to_label} 的归档或历史手册，请联系管理员执行 /watch_backfill。",
@@ -801,7 +901,7 @@ class RuleVersionStore:
             return single
 
         rf = (rule_filter or "").strip()
-        hist_dir = self._dir(source_key) / "history"
+        hist_dir = self._history_dir(source_key, season)
         old_hist = hist_dir / f"{_safe_part(from_label)}.md"
         new_hist = hist_dir / f"{_safe_part(to_label)}.md"
 
@@ -842,7 +942,7 @@ class RuleVersionStore:
                 used += cost
             supp_tus: list[dict[str, Any]] = []
             for lbl in expected_tus:
-                ar = self.get_tu_archive(source_key, lbl)
+                ar = self.get_tu_archive(source_key, lbl, season=season)
                 if ar:
                     md = str(ar.get("markdown") or "").strip()
                     if rf and rf.lower() not in md.lower():
@@ -886,7 +986,7 @@ class RuleVersionStore:
         omitted_due_to_budget: list[str] = []
 
         for lbl in expected_tus:
-            ar = self.get_tu_archive(source_key, lbl)
+            ar = self.get_tu_archive(source_key, lbl, season=season)
             if ar is None:
                 missing.append(lbl)
                 continue

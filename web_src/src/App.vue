@@ -279,16 +279,22 @@ function buttonColumns(el) {
   return (el?.columns || []).flatMap((c) => (c.elements || []).filter((e) => e.tag === 'button'));
 }
 
-const ruleDiff = reactive({ open: false, loading: false, title: '', markdown: '', found: false, message: '' });
-async function openRuleDiff(rs, filename = '') {
-  ruleDiff.open = true; ruleDiff.loading = true; ruleDiff.title = filename ? `${rs.label} (${filename})` : rs.label;
-  ruleDiff.markdown = ''; ruleDiff.found = false; ruleDiff.message = '';
+const ruleDiff = reactive({ open: false, loading: false, title: '', markdown: '', found: false, mode: 'diff', pdfUrl: '', message: '' });
+async function openRuleDiff(rs, filename = '', season = '') {
+  ruleDiff.open = true; ruleDiff.loading = true;
+  ruleDiff.title = filename ? `${rs.label} (${filename})` : (season ? `${rs.label} · ${season}` : rs.label);
+  ruleDiff.markdown = ''; ruleDiff.found = false; ruleDiff.mode = 'diff'; ruleDiff.pdfUrl = ''; ruleDiff.message = '';
   try {
-    const params = filename ? { source_key: rs.key, filename } : { source_key: rs.key };
+    const params = { source_key: rs.key };
+    if (filename) params.filename = filename;
+    if (season) params.season = season;
     const res = await apiGet('rule_diff', params);
     ruleDiff.found = !!res.found;
+    ruleDiff.mode = res.mode || 'diff';
+    ruleDiff.pdfUrl = res.pdf_url || '';
+    if (res.filename && !filename) ruleDiff.title = `${rs.label} · ${res.filename}`;
     ruleDiff.markdown = res.markdown || '';
-    ruleDiff.message = res.found ? '' : '还没有可查看的规则差异报告（首次基线、跨格式重建与无差异更新不生成报告）。';
+    ruleDiff.message = res.found ? '' : '还没有可查看的规则差异或官方 TU 归档（可先点「回溯往期 TU」补齐）。';
   } catch (error) {
     ruleDiff.message = error?.message || String(error);
   } finally {
@@ -297,19 +303,30 @@ async function openRuleDiff(rs, filename = '') {
 }
 
 const timelineDlg = reactive({
-  open: false, loading: false, analyzingVer: '', source: null,
-  query: '', timeline: [], hits: [], history_versions: [], error: '',
+  open: false, loading: false, analyzingVer: '', deletingSeason: false, source: null,
+  season: '', seasons: [], query: '', timeline: [], hits: [], history_versions: [], error: '',
 });
+
+const seasonSelectItems = computed(() => [
+  { title: '当前赛季', value: '' },
+  ...(timelineDlg.seasons || []).map((s) => ({
+    title: `旧赛季 · ${s.season}（归档 ${s.tu_archive_count || 0} 期 / 差异 ${s.diff_count || 0} 份）`,
+    value: s.season,
+  })),
+]);
 
 async function loadTimeline() {
   if (!timelineDlg.source) return;
   timelineDlg.loading = true;
   timelineDlg.error = '';
   try {
-    const res = await apiGet('rule_timeline', {
+    const params = {
       source_key: timelineDlg.source.key,
       query: (timelineDlg.query || '').trim(),
-    });
+    };
+    if (timelineDlg.season) params.season = timelineDlg.season;
+    const res = await apiGet('rule_timeline', params);
+    timelineDlg.seasons = res.seasons || [];
     timelineDlg.timeline = res.timeline || [];
     timelineDlg.hits = res.hits || [];
     timelineDlg.history_versions = res.history_versions || [];
@@ -322,9 +339,28 @@ async function loadTimeline() {
 
 async function openTimeline(rs) {
   timelineDlg.source = rs;
+  timelineDlg.season = '';
+  timelineDlg.seasons = rs.seasons || [];
   timelineDlg.query = '';
   timelineDlg.open = true;
   await loadTimeline();
+}
+
+async function deleteArchivedSeason() {
+  if (!timelineDlg.source || !timelineDlg.season) return;
+  timelineDlg.deletingSeason = true;
+  try {
+    const target = timelineDlg.season;
+    await apiPost('rule_season_delete', { source_key: timelineDlg.source.key, season: target });
+    notify(`已删除旧赛季归档：${target}`);
+    timelineDlg.season = '';
+    await loadTimeline();
+    await loadState();
+  } catch (error) {
+    notify(error?.message || String(error), 'error');
+  } finally {
+    timelineDlg.deletingSeason = false;
+  }
 }
 
 async function analyzeTu(version) {
@@ -437,8 +473,11 @@ onBeforeUnmount(() => offContext());
                     </div>
                     <div class="d-flex flex-wrap ga-2 mb-3">
                       <v-chip size="small" variant="tonal" color="primary">当前版：{{ rs.current_version || '尚无基线' }}</v-chip>
-                      <v-chip size="small" variant="tonal">上一版：{{ rs.previous_version || '无' }}</v-chip>
+                      <v-chip size="small" variant="tonal">
+                        {{ rs.previous_version ? `上一版：${rs.previous_version}` : (rs.current_version ? '基线版（待下期更新）' : '上一版：无') }}
+                      </v-chip>
                       <v-chip size="small" variant="tonal" color="secondary">差异 {{ rs.diff_count || 0 }} 份 · 已归档 {{ rs.tu_archive_count || 0 }} 期</v-chip>
+                      <v-chip v-if="rs.seasons?.length" size="small" variant="outlined">旧赛季 {{ rs.seasons.length }}</v-chip>
                       <v-chip v-if="rs.pending_version" size="small" variant="tonal" color="warning">待投递：{{ rs.pending_from_version }} → {{ rs.pending_version }}</v-chip>
                     </div>
                     <div class="d-flex flex-wrap ga-2 mb-2">
@@ -601,6 +640,27 @@ onBeforeUnmount(() => offContext());
       <v-dialog v-model="timelineDlg.open" max-width="920">
         <v-card :title="`规则演变时间线与检索 · ${timelineDlg.source?.label || ''}`">
           <v-card-text>
+            <div v-if="timelineDlg.seasons.length" class="d-flex flex-wrap align-center ga-2 mb-3">
+              <v-select
+                v-model="timelineDlg.season"
+                :items="seasonSelectItems"
+                label="查看赛季"
+                density="compact"
+                hide-details
+                style="max-width: 360px"
+                @update:model-value="loadTimeline"
+              />
+              <v-btn
+                v-if="timelineDlg.season"
+                size="small"
+                variant="tonal"
+                color="error"
+                prepend-icon="mdi-delete-outline"
+                :loading="timelineDlg.deletingSeason"
+                @click="deleteArchivedSeason"
+              >删除该旧赛季归档</v-btn>
+            </div>
+            <v-alert v-if="timelineDlg.season" type="info" variant="tonal" density="compact" class="mb-3" :text="`当前为已归档旧赛季（${timelineDlg.season}）只读视图，不影响当前赛季推送与检索。`" />
             <div class="d-flex ga-2 mb-3">
               <v-text-field v-model="timelineDlg.query" label="按规则编号或 TU 期次搜索（如 G101、R101、TU15）" density="compact" hide-details clearable @keyup.enter="loadTimeline" />
               <v-btn color="primary" prepend-icon="mdi-magnify" :loading="timelineDlg.loading" @click="loadTimeline">检索</v-btn>
@@ -641,10 +701,18 @@ onBeforeUnmount(() => offContext());
                       <v-chip size="x-small" color="error" variant="tonal">-{{ item.counts?.removed || 0 }}</v-chip>
                     </template>
                     <v-chip v-else-if="item.from_combined" size="x-small" variant="outlined">Combined 切分</v-chip>
+                    <v-chip v-if="item.is_no_change" size="x-small" color="grey" variant="tonal">官方无变更 (N/A)</v-chip>
                     <v-spacer />
-                    <v-btn v-if="item.kind === 'diff'" size="x-small" variant="tonal" @click="openRuleDiff(timelineDlg.source, item.diff_filename)">查看完整差异</v-btn>
+                    <v-btn v-if="item.kind === 'diff'" size="x-small" variant="tonal" @click="openRuleDiff(timelineDlg.source, item.diff_filename, timelineDlg.season)">查看完整差异</v-btn>
                     <template v-else>
-                      <v-btn size="x-small" variant="tonal" color="primary" :loading="timelineDlg.analyzingVer === item.version" @click="analyzeTu(item.version)">{{ item.has_ai_summary ? '重新 AI 分析' : 'AI 分析' }}</v-btn>
+                      <v-btn
+                        v-if="!timelineDlg.season"
+                        size="x-small"
+                        :variant="item.is_no_change ? 'text' : 'tonal'"
+                        :color="item.is_no_change ? 'grey' : 'primary'"
+                        :loading="timelineDlg.analyzingVer === item.version"
+                        @click="analyzeTu(item.version)"
+                      >{{ item.has_ai_summary ? '重新 AI 分析' : 'AI 分析' }}</v-btn>
                       <v-btn v-if="item.pdf_url" size="x-small" variant="text" :href="item.pdf_url" target="_blank" rel="noopener noreferrer">PDF</v-btn>
                     </template>
                   </div>
@@ -662,6 +730,12 @@ onBeforeUnmount(() => offContext());
       <v-dialog v-model="ruleDiff.open" max-width="860">
         <v-card :title="`规则差异报告 · ${ruleDiff.title}`">
           <v-card-text>
+            <div v-if="ruleDiff.found && ruleDiff.mode === 'official_tu'" class="d-flex align-center ga-2 mb-2">
+              <v-chip size="x-small" color="secondary" variant="tonal">官方当期 TU 兜底视图</v-chip>
+              <span class="text-caption text-medium-emphasis">当前尚未有前后两版全本对比，自动展示最新已归档官方 Team Update。</span>
+              <v-spacer />
+              <a v-if="ruleDiff.pdfUrl" :href="ruleDiff.pdfUrl" target="_blank" rel="noopener noreferrer" class="text-caption">打开官方 PDF</a>
+            </div>
             <v-progress-linear v-if="ruleDiff.loading" indeterminate color="primary" class="mb-3" />
             <v-alert v-else-if="!ruleDiff.found" type="info" variant="tonal" :text="ruleDiff.message || '还没有可查看的规则差异报告'" />
             <pre v-else class="preview-pre">{{ ruleDiff.markdown }}</pre>
