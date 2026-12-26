@@ -63,6 +63,21 @@ class DeliveryHistoryRow(TypedDict):
     version: str | None
     published_at: str | None
 
+
+class SeenItemRow(TypedDict):
+    source_key: str
+    item_id: str
+    title: str
+    url: str
+    version: str
+    published_at: str
+    content_hash: str
+    excerpt: str
+    seen_at: float
+    ai_summary: str
+    ai_summary_at: float | None
+    ai_summary_used_ai: bool
+
 SUPPORTED_SOURCE_TYPES: tuple[str, ...] = (
     "ftc_rules",
     "frc_rules",
@@ -256,11 +271,17 @@ class WatcherStore:
                 content_hash TEXT NOT NULL DEFAULT '',
                 excerpt TEXT NOT NULL DEFAULT '',
                 seen_at REAL NOT NULL,
+                ai_summary TEXT NOT NULL DEFAULT '',
+                ai_summary_at REAL,
+                ai_summary_used_ai INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (source_key, item_id)
             );
 
             CREATE INDEX IF NOT EXISTS idx_seen_items_seen_at
                 ON seen_items(seen_at);
+
+            CREATE INDEX IF NOT EXISTS idx_seen_items_source_seen
+                ON seen_items(source_key, seen_at DESC);
 
             CREATE TABLE IF NOT EXISTS sub_delivered (
                 sub_id INTEGER NOT NULL,
@@ -315,6 +336,15 @@ class WatcherStore:
             await conn.execute("ALTER TABLE subscriptions ADD COLUMN exclude_keywords TEXT NOT NULL DEFAULT '[]'")
         if "poll_interval_minutes" not in existing_cols:
             await conn.execute("ALTER TABLE subscriptions ADD COLUMN poll_interval_minutes INTEGER")
+
+        cur_seen = await conn.execute("PRAGMA table_info(seen_items)")
+        seen_cols = {str(r["name"]) for r in await cur_seen.fetchall()}
+        if "ai_summary" not in seen_cols:
+            await conn.execute("ALTER TABLE seen_items ADD COLUMN ai_summary TEXT NOT NULL DEFAULT ''")
+        if "ai_summary_at" not in seen_cols:
+            await conn.execute("ALTER TABLE seen_items ADD COLUMN ai_summary_at REAL")
+        if "ai_summary_used_ai" not in seen_cols:
+            await conn.execute("ALTER TABLE seen_items ADD COLUMN ai_summary_used_ai INTEGER NOT NULL DEFAULT 0")
         await conn.commit()
         self._conn = conn
 
@@ -868,16 +898,20 @@ class WatcherStore:
         published_at: str = "",
         content_hash: str = "",
         excerpt: str = "",
+        ai_summary: str = "",
+        ai_summary_used_ai: bool = False,
     ) -> bool:
         """Record an item in ``seen_items``. Returns ``True`` if newly inserted."""
         conn = self._require_conn()
         now = time.time()
+        clean_summary = (ai_summary or "").strip()[:8000]
+        summary_at = now if clean_summary else None
         cur = await conn.execute(
             """
             INSERT OR IGNORE INTO seen_items (
                 source_key, item_id, title, url, version, published_at,
-                content_hash, excerpt, seen_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                content_hash, excerpt, seen_at, ai_summary, ai_summary_at, ai_summary_used_ai
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 source_key,
@@ -887,12 +921,113 @@ class WatcherStore:
                 version[:100],
                 published_at[:100],
                 content_hash[:128],
-                excerpt[:1000],
+                excerpt[:3000],
                 now,
+                clean_summary,
+                summary_at,
+                int(bool(ai_summary_used_ai and clean_summary)),
             ),
+        )
+        inserted = (cur.rowcount or 0) > 0
+        if not inserted and clean_summary:
+            await conn.execute(
+                """
+                UPDATE seen_items
+                SET ai_summary = ?, ai_summary_at = ?, ai_summary_used_ai = ?
+                WHERE source_key = ? AND item_id = ?
+                """,
+                (clean_summary, now, int(bool(ai_summary_used_ai)), source_key, item_id),
+            )
+        await conn.commit()
+        return inserted
+
+    @staticmethod
+    def _row_to_seen_item(row: aiosqlite.Row) -> SeenItemRow:
+        keys = set(row.keys())
+        return {
+            "source_key": str(row["source_key"]),
+            "item_id": str(row["item_id"]),
+            "title": str(row["title"] or ""),
+            "url": str(row["url"] or ""),
+            "version": str(row["version"] or ""),
+            "published_at": str(row["published_at"] or ""),
+            "content_hash": str(row["content_hash"] or ""),
+            "excerpt": str(row["excerpt"] or ""),
+            "seen_at": float(row["seen_at"] or 0.0),
+            "ai_summary": str(row["ai_summary"] or "") if "ai_summary" in keys else "",
+            "ai_summary_at": float(row["ai_summary_at"]) if ("ai_summary_at" in keys and row["ai_summary_at"] is not None) else None,
+            "ai_summary_used_ai": bool(row["ai_summary_used_ai"]) if "ai_summary_used_ai" in keys else False,
+        }
+
+    async def save_item_ai_summary(
+        self,
+        source_key: str,
+        item_id: str,
+        ai_summary: str,
+        *,
+        used_ai: bool = True,
+    ) -> bool:
+        """Persist or refresh cached AI summary for a single seen item."""
+        conn = self._require_conn()
+        clean = (ai_summary or "").strip()[:8000]
+        cur = await conn.execute(
+            """
+            UPDATE seen_items
+            SET ai_summary = ?, ai_summary_at = ?, ai_summary_used_ai = ?
+            WHERE source_key = ? AND item_id = ?
+            """,
+            (clean, time.time() if clean else None, int(bool(used_ai and clean)), source_key, item_id),
         )
         await conn.commit()
         return (cur.rowcount or 0) > 0
+
+    async def get_seen_item(self, source_key: str, item_id: str) -> SeenItemRow | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "SELECT * FROM seen_items WHERE source_key = ? AND item_id = ?",
+            (source_key, item_id),
+        )
+        row = await cur.fetchone()
+        return self._row_to_seen_item(row) if row is not None else None
+
+    async def list_seen_items(
+        self,
+        source_key: str,
+        *,
+        query: str = "",
+        limit: int = 50,
+        item_ids: list[str] | None = None,
+    ) -> list[SeenItemRow]:
+        """List historical items for one source, newest first, optionally filtered by keyword or item IDs."""
+        conn = self._require_conn()
+        cap = max(1, min(int(limit), 200))
+        clauses = ["source_key = ?"]
+        params: list[Any] = [source_key]
+        if item_ids:
+            clean_ids = [str(i).strip() for i in item_ids if str(i).strip()][:50]
+            if not clean_ids:
+                return []
+            placeholders = ", ".join("?" for _ in clean_ids)
+            clauses.append(f"item_id IN ({placeholders})")
+            params.extend(clean_ids)
+        q = (query or "").strip()
+        if q:
+            like = f"%{q}%"
+            clauses.append("(title LIKE ? OR version LIKE ? OR excerpt LIKE ? OR ai_summary LIKE ?)")
+            params.extend([like, like, like, like])
+        where_sql = " AND ".join(clauses)
+        params.append(cap)
+        cur = await conn.execute(
+            f"""
+            SELECT * FROM seen_items
+            WHERE {where_sql}
+            ORDER BY CASE WHEN published_at != '' THEN published_at ELSE '' END DESC, seen_at DESC
+            LIMIT ?
+            """,
+            params,
+        )
+        rows = await cur.fetchall()
+        return [self._row_to_seen_item(r) for r in rows]
 
     async def is_item_seen_by_hash(self, source_key: str, content_hash: str) -> bool:
         if not content_hash:
@@ -1051,3 +1186,247 @@ class WatcherStore:
             )
         await conn.commit()
         return cur.rowcount or 0
+
+    # ---- Local Storage Overview & Safe Tiered Cleanup ----
+
+    def _db_disk_bytes(self) -> int:
+        total = 0
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(str(self.db_path) + suffix)
+            if p.is_file():
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    async def get_storage_overview(self) -> dict[str, Any]:
+        """Return read-only SQLite size, table counts, and per-source storage stats."""
+        conn = self._require_conn()
+        counts: dict[str, int] = {}
+        for tbl in (
+            TABLE_SUBSCRIPTIONS,
+            TABLE_SEEN_ITEMS,
+            TABLE_SOURCE_SNAPSHOTS,
+            TABLE_SOURCE_FETCH_STATE,
+            TABLE_SUB_DELIVERED,
+            TABLE_QUIET_QUEUE,
+            TABLE_DELIVERY_STATE,
+        ):
+            cur = await conn.execute(f"SELECT COUNT(*) FROM {tbl}")
+            row = await cur.fetchone()
+            counts[tbl] = int(row[0]) if row is not None else 0
+
+        cur_ai = await conn.execute("SELECT COUNT(*) FROM seen_items WHERE ai_summary != ''")
+        row_ai = await cur_ai.fetchone()
+        counts["seen_items_with_ai"] = int(row_ai[0]) if row_ai is not None else 0
+
+        sub_meta: dict[str, dict[str, Any]] = {}
+        cur_subs = await conn.execute("SELECT id, source_key, source_type, name, enabled FROM subscriptions ORDER BY id")
+        for r in await cur_subs.fetchall():
+            sk = str(r["source_key"])
+            entry = sub_meta.setdefault(
+                sk,
+                {"source_key": sk, "source_type": str(r["source_type"]), "name": str(r["name"] or sk), "sub_count": 0, "enabled_count": 0},
+            )
+            entry["sub_count"] += 1
+            if r["enabled"]:
+                entry["enabled_count"] += 1
+
+        seen_stats: dict[str, dict[str, Any]] = {}
+        cur_seen = await conn.execute(
+            """
+            SELECT source_key,
+                   COUNT(*) AS seen_count,
+                   SUM(CASE WHEN ai_summary != '' THEN 1 ELSE 0 END) AS ai_count,
+                   MAX(seen_at) AS latest_seen_at
+            FROM seen_items
+            GROUP BY source_key
+            """
+        )
+        for r in await cur_seen.fetchall():
+            sk = str(r["source_key"])
+            seen_stats[sk] = {
+                "seen_count": int(r["seen_count"] or 0),
+                "ai_cache_count": int(r["ai_count"] or 0),
+                "latest_seen_at": float(r["latest_seen_at"]) if r["latest_seen_at"] is not None else None,
+            }
+
+        snap_keys: set[str] = set()
+        cur_snap = await conn.execute("SELECT source_key FROM source_snapshots")
+        for r in await cur_snap.fetchall():
+            snap_keys.add(str(r["source_key"]))
+
+        state_keys: set[str] = set()
+        cur_st = await conn.execute("SELECT source_key FROM source_fetch_state")
+        for r in await cur_st.fetchall():
+            state_keys.add(str(r["source_key"]))
+
+        all_keys = sorted(set(sub_meta.keys()) | set(seen_stats.keys()) | snap_keys | state_keys)
+        per_source: list[dict[str, Any]] = []
+        orphan_count = 0
+        for sk in all_keys:
+            meta = sub_meta.get(sk)
+            is_orphan = meta is None
+            if is_orphan:
+                orphan_count += 1
+            st_row = seen_stats.get(sk, {})
+            per_source.append({
+                "source_key": sk,
+                "source_type": meta["source_type"] if meta else (sk.split(":", 1)[0] if ":" in sk else "unknown"),
+                "name": meta["name"] if meta else sk,
+                "sub_count": meta["sub_count"] if meta else 0,
+                "enabled_count": meta["enabled_count"] if meta else 0,
+                "is_orphan": is_orphan,
+                "seen_count": int(st_row.get("seen_count", 0)),
+                "ai_cache_count": int(st_row.get("ai_cache_count", 0)),
+                "latest_seen_at": st_row.get("latest_seen_at"),
+                "has_snapshot": sk in snap_keys,
+                "has_fetch_state": sk in state_keys,
+            })
+
+        return {
+            "db_filename": self.db_path.name,
+            "db_bytes": self._db_disk_bytes(),
+            "counts": counts,
+            "orphan_source_count": orphan_count,
+            "per_source": per_source,
+        }
+
+    async def clear_ai_summaries(self, source_key: str | None = None) -> int:
+        """Clear cached AI summaries in ``seen_items`` without removing item history."""
+        conn = self._require_conn()
+        if source_key:
+            cur = await conn.execute(
+                "UPDATE seen_items SET ai_summary = '', ai_summary_at = NULL, ai_summary_used_ai = 0 WHERE source_key = ? AND ai_summary != ''",
+                (source_key,),
+            )
+        else:
+            cur = await conn.execute(
+                "UPDATE seen_items SET ai_summary = '', ai_summary_at = NULL, ai_summary_used_ai = 0 WHERE ai_summary != ''"
+            )
+        await conn.commit()
+        return cur.rowcount or 0
+
+    async def prune_seen_items_by_days(
+        self,
+        retention_days: int,
+        *,
+        source_key: str | None = None,
+    ) -> tuple[int, int]:
+        """Prune ``seen_items`` (and matching ``sub_delivered``) older than ``retention_days``."""
+        conn = self._require_conn()
+        days = max(1, int(retention_days))
+        cutoff = time.time() - days * 86400
+        if source_key:
+            c1 = await conn.execute(
+                "DELETE FROM seen_items WHERE source_key = ? AND seen_at < ?",
+                (source_key, cutoff),
+            )
+            c2 = await conn.execute(
+                """
+                DELETE FROM sub_delivered
+                WHERE delivered_at < ?
+                  AND sub_id IN (SELECT id FROM subscriptions WHERE source_key = ?)
+                """,
+                (cutoff, source_key),
+            )
+        else:
+            c1 = await conn.execute("DELETE FROM seen_items WHERE seen_at < ?", (cutoff,))
+            c2 = await conn.execute("DELETE FROM sub_delivered WHERE delivered_at < ?", (cutoff,))
+        await conn.commit()
+        return (c1.rowcount or 0), (c2.rowcount or 0)
+
+    async def trim_source_seen_items(self, source_key: str, keep_latest: int) -> int:
+        """Keep only the newest ``keep_latest`` rows in ``seen_items`` for ``source_key``."""
+        conn = self._require_conn()
+        keep = max(0, int(keep_latest))
+        cur = await conn.execute(
+            """
+            SELECT item_id FROM seen_items
+            WHERE source_key = ?
+            ORDER BY CASE WHEN published_at != '' THEN published_at ELSE '' END DESC, seen_at DESC
+            """,
+            (source_key,),
+        )
+        all_ids = [str(r["item_id"]) for r in await cur.fetchall()]
+        to_delete = all_ids[keep:]
+        if not to_delete:
+            return 0
+        placeholders = ", ".join("?" for _ in to_delete)
+        c1 = await conn.execute(
+            f"DELETE FROM seen_items WHERE source_key = ? AND item_id IN ({placeholders})",
+            [source_key, *to_delete],
+        )
+        await conn.commit()
+        return c1.rowcount or 0
+
+    async def clean_orphan_sources(self) -> dict[str, int]:
+        """Remove cached ``seen_items``, ``source_snapshots``, and ``source_fetch_state`` for deleted subscriptions."""
+        conn = self._require_conn()
+        c_seen = await conn.execute(
+            "DELETE FROM seen_items WHERE source_key NOT IN (SELECT DISTINCT source_key FROM subscriptions)"
+        )
+        c_snap = await conn.execute(
+            "DELETE FROM source_snapshots WHERE source_key NOT IN (SELECT DISTINCT source_key FROM subscriptions)"
+        )
+        c_state = await conn.execute(
+            "DELETE FROM source_fetch_state WHERE source_key NOT IN (SELECT DISTINCT source_key FROM subscriptions)"
+        )
+        await conn.commit()
+        return {
+            "seen_items": c_seen.rowcount or 0,
+            "source_snapshots": c_snap.rowcount or 0,
+            "source_fetch_state": c_state.rowcount or 0,
+        }
+
+    async def reset_source_baseline(self, source_key: str) -> dict[str, int]:
+        """Reset fetch headers, snapshot, delivered cursors, and ``baseline_seeded`` for one source.
+
+        Next poll will silently rebuild baseline (never flooding active chats).
+        """
+        conn = self._require_conn()
+        c_state = await conn.execute("DELETE FROM source_fetch_state WHERE source_key = ?", (source_key,))
+        c_snap = await conn.execute("DELETE FROM source_snapshots WHERE source_key = ?", (source_key,))
+        c_deliv = await conn.execute(
+            "DELETE FROM sub_delivered WHERE sub_id IN (SELECT id FROM subscriptions WHERE source_key = ?)",
+            (source_key,),
+        )
+        c_quiet = await conn.execute("DELETE FROM quiet_queue WHERE source_key = ?", (source_key,))
+        c_subs = await conn.execute(
+            "UPDATE subscriptions SET baseline_seeded = 0, last_error = '', updated_at = ? WHERE source_key = ?",
+            (time.time(), source_key),
+        )
+        await conn.commit()
+        return {
+            "subscriptions_reset": c_subs.rowcount or 0,
+            "sub_delivered_cleared": c_deliv.rowcount or 0,
+            "quiet_queue_cleared": c_quiet.rowcount or 0,
+            "fetch_state_cleared": c_state.rowcount or 0,
+            "snapshots_cleared": c_snap.rowcount or 0,
+        }
+
+    async def clear_quiet_queue(self, sub_id: int | None = None) -> int:
+        """Delete queued quiet-hours items (for one subscription or all)."""
+        conn = self._require_conn()
+        if sub_id is None:
+            cur = await conn.execute("DELETE FROM quiet_queue")
+        else:
+            cur = await conn.execute("DELETE FROM quiet_queue WHERE sub_id = ?", (int(sub_id),))
+        await conn.commit()
+        return cur.rowcount or 0
+
+    async def vacuum(self) -> tuple[int, int]:
+        """Run WAL checkpoint and VACUUM to reclaim unused SQLite space."""
+        conn = self._require_conn()
+        before = self._db_disk_bytes()
+        await conn.commit()
+        async with aiosqlite.connect(str(self.db_path), isolation_level=None) as maint:
+            async with maint.execute("PRAGMA wal_checkpoint(TRUNCATE);") as cur:
+                await cur.fetchall()
+            async with maint.execute("VACUUM;") as cur:
+                await cur.fetchall()
+            async with maint.execute("PRAGMA wal_checkpoint(TRUNCATE);") as cur:
+                await cur.fetchall()
+        after = self._db_disk_bytes()
+        return before, after

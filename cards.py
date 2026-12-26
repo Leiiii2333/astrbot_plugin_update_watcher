@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from .fetchers import FeedItem
-from .summarizer import SummaryResult
+from .summarizer import AI_FALLBACK_NOTE, SummaryResult
 
 
 def extract_tu_badge(item: FeedItem) -> str:
@@ -34,17 +34,34 @@ def template_for_item(item: FeedItem) -> str:
     return "blue"
 
 
-def _markdown_excerpt(item: FeedItem, summary: SummaryResult, max_chars: int = 1200) -> str:
+def _markdown_excerpt(item: FeedItem, summary: SummaryResult, max_chars: int = 3000) -> str:
+    cap = max_chars if summary.used_llm else min(max_chars, 1200)
     body = (summary.bullets or item.excerpt or item.title or "").strip()
-    if len(body) > max_chars:
-        body = body[:max_chars].rstrip() + "..."
+    if len(body) > cap:
+        body = body[:cap].rstrip() + "..."
     meta: list[str] = []
     if item.version:
         meta.append(f"版本：{item.version}")
     if item.published_at:
         meta.append(f"时间：{item.published_at}")
-    prefix = (" · ".join(meta) + "\n") if meta else ""
-    return prefix + body
+    lines: list[str] = []
+    if summary.ai_attempted and not summary.used_llm:
+        lines.append(AI_FALLBACK_NOTE)
+    if meta:
+        lines.append(" · ".join(meta))
+    if body:
+        lines.append(body)
+    return "\n".join(lines)
+
+
+def _category_badge(item: FeedItem) -> str:
+    mapping = {
+        "github_releases": "GitHub Release",
+        "rss": "RSS",
+        "json_feed": "JSON Feed",
+        "webpage": "网页变更",
+    }
+    return mapping.get(item.category, "")
 
 
 def _cover_element(cover_image_key: str) -> dict[str, Any] | None:
@@ -80,25 +97,30 @@ def build_item_card(
 ) -> dict[str, Any]:
     """Build a single-update Feishu Card JSON 2.0 payload."""
     title = source_name or item.source_key or "更新通知"
-    badge = extract_tu_badge(item)
+    badge = extract_tu_badge(item) or _category_badge(item)
     header: dict[str, Any] = {
         "title": {"tag": "plain_text", "content": f"{title} · 更新通知"},
         "subtitle": {"tag": "plain_text", "content": item.title[:120]},
         "template": template_for_item(item),
     }
+    tags: list[dict[str, Any]] = []
     if badge:
-        header["text_tag_list"] = [
-            {"tag": "text_tag", "text": {"tag": "plain_text", "content": badge}, "color": "blue"}
-        ]
+        tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": badge}, "color": "blue"})
+    if summary.used_llm:
+        tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": "AI 摘要"}, "color": "turquoise"})
+    else:
+        tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": "原文摘录"}, "color": "neutral"})
+    header["text_tag_list"] = tags[:3]
     elements: list[dict[str, Any]] = []
     cover = _cover_element(cover_image_key)
     if cover is not None:
         elements.append(cover)
-    body_md = _markdown_excerpt(item, summary)
+    body_md = _markdown_excerpt(item, summary, max_chars=3000)
     if remaining > 0:
         body_md += f"\n\n另有 {remaining} 条更新，将在下次推送。"
     elements.append({"tag": "markdown", "content": body_md})
-    button = _original_button(item.url)
+    btn_label = "查看 Release" if item.category == "github_releases" else "查看原文"
+    button = _original_button(item.url, label=btn_label)
     if button is not None:
         elements.append({"tag": "column_set", "flex_mode": "flow", "columns": [{"tag": "column", "width": "auto", "elements": [button]}]})
     return {
@@ -188,15 +210,27 @@ def build_rule_update_card(
     tags: list[dict[str, Any]] = []
     if fmt in ("HTML", "PDF"):
         tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": fmt}, "color": "turquoise"})
+    if used_ai:
+        tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": "AI 摘要"}, "color": "blue"})
     if added + modified + removed > 0:
+        parts: list[str] = []
         if added > 0:
-            tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": f"+{added} 新增"}, "color": "green"})
+            parts.append(f"+{added} 新增")
         if modified > 0:
-            tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": f"{modified} 修改"}, "color": "blue"})
-        if removed > 0 and len(tags) < 3:
-            tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": f"{removed} 删除"}, "color": "red"})
-    else:
-        tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": "官方 TU 摘要" if used_ai else "当前基线"}, "color": "blue"})
+            parts.append(f"~{modified} 修改")
+        if removed > 0:
+            parts.append(f"-{removed} 删除")
+        if len(tags) + len(parts) <= 3:
+            if added > 0:
+                tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": f"+{added} 新增"}, "color": "green"})
+            if modified > 0:
+                tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": f"{modified} 修改"}, "color": "blue"})
+            if removed > 0:
+                tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": f"{removed} 删除"}, "color": "red"})
+        else:
+            tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": " ".join(parts)}, "color": "green"})
+    elif not used_ai:
+        tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": "当前基线"}, "color": "blue"})
 
     header: dict[str, Any] = {
         "title": {"tag": "plain_text", "content": f"{source_label} · 规则更新"},
@@ -207,6 +241,8 @@ def build_rule_update_card(
     body = (summary_text or "").strip()[:5000]
     if not used_ai and show_ai_fallback_note:
         body = "（AI 摘要暂不可用，以下为本地分类摘要）\n" + body
+    if added + modified + removed > 0:
+        body = f"{body}\n\n**变更统计**：新增 {added} 条 · 修改 {modified} 条 · 删除 {removed} 条"
     elements: list[dict[str, Any]] = [
         {"tag": "markdown", "content": body},
     ]

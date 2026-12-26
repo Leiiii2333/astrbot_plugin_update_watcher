@@ -75,7 +75,12 @@ from .store import (
     normalize_keywords,
     normalize_poll_interval,
 )
-from .summarizer import SummaryResult, summarize_item_structured
+from .summarizer import (
+    SummaryResult,
+    build_cached_summary_result,
+    summarize_feed_comparison,
+    summarize_item_structured,
+)
 
 PLUGIN_NAME = "astrbot_plugin_update_watcher"
 INITIAL_POLL_DELAY_SECONDS = 12
@@ -1380,6 +1385,44 @@ class UpdateWatcherPlugin(Star):
         text = build_items_text(rows, source_name=source_name, remaining=remaining)
         return await self._send_text(sub.umo, text)
 
+    async def _summarize_feed_item(
+        self,
+        sub: Subscription,
+        item: FeedItem,
+        *,
+        enable_llm: bool,
+        provider_id: str = "",
+        max_source_chars: int = 5000,
+        allow_cache_read: bool = True,
+        save_cache_if_exists: bool = False,
+    ) -> SummaryResult:
+        """Single owner for non-rule AI summarization with seen_items cache reuse."""
+        source_name = sub.name or sub.source_key
+        if enable_llm and allow_cache_read:
+            existing = await self.store.get_seen_item(item.source_key, item.item_id)
+            if existing is not None and existing["ai_summary"] and existing["ai_summary_used_ai"]:
+                return build_cached_summary_result(
+                    item, existing["ai_summary"], source_name=source_name, used_llm=True,
+                )
+        resolved_pid = provider_id.strip()
+        if enable_llm and not resolved_pid:
+            resolved_pid = (await self._resolve_rule_provider_id(sub.umo)) or str(
+                self.config.get("summary_provider_id", "") or ""
+            ).strip()
+        summary = await summarize_item_structured(
+            self.context,
+            item,
+            source_name=source_name,
+            enable_llm=enable_llm,
+            provider_id=resolved_pid,
+            max_source_chars=max_source_chars,
+        )
+        if save_cache_if_exists and summary.used_llm and summary.bullets:
+            await self.store.save_item_ai_summary(
+                item.source_key, item.item_id, summary.bullets, used_ai=True,
+            )
+        return summary
+
     async def _flush_quiet_queue(
         self,
         stats: dict[str, Any],
@@ -1427,9 +1470,9 @@ class UpdateWatcherPlugin(Star):
             rows: list[tuple[FeedItem, SummaryResult]] = []
             try:
                 for item in to_send:
-                    summary = await summarize_item_structured(
-                        self.context, item,
-                        source_name=sub.name or sub.source_key,
+                    summary = await self._summarize_feed_item(
+                        sub,
+                        item,
                         enable_llm=global_llm and sub.summary_enabled,
                         provider_id=sub_provider_id,
                         max_source_chars=max_source_chars,
@@ -1451,7 +1494,14 @@ class UpdateWatcherPlugin(Star):
 
             await self.store.record_delivery_success(sub.umo, now=self._now())
             sent_ids: list[str] = []
-            for item, _ in rows:
+            for item, summary in rows:
+                if summary.bullets:
+                    await self.store.save_item_ai_summary(
+                        item.source_key,
+                        item.item_id,
+                        summary.bullets,
+                        used_ai=summary.used_llm,
+                    )
                 await self.store.mark_delivered(sub.id, item.item_id)
                 sent_ids.append(item.item_id)
                 stats["sent_items"] += 1
@@ -1669,9 +1719,9 @@ class UpdateWatcherPlugin(Star):
                     rows: list[tuple[FeedItem, SummaryResult]] = []
                     try:
                         for item in to_send:
-                            summary = await summarize_item_structured(
-                                self.context, item,
-                                source_name=sub.name or sub.source_key,
+                            summary = await self._summarize_feed_item(
+                                sub,
+                                item,
                                 enable_llm=global_llm and sub.summary_enabled,
                                 provider_id=sub_provider_id,
                                 max_source_chars=max_source_chars,
@@ -1694,12 +1744,14 @@ class UpdateWatcherPlugin(Star):
                         continue
 
                     await self.store.record_delivery_success(sub.umo, now=self._now())
-                    for cur_item, _summary in rows:
+                    for cur_item, cur_summary in rows:
                         await self.store.record_seen_item(
                             source_key=cur_item.source_key, item_id=cur_item.item_id,
                             title=cur_item.title, url=cur_item.url, version=cur_item.version,
                             published_at=cur_item.published_at, content_hash=cur_item.content_hash,
                             excerpt=cur_item.excerpt,
+                            ai_summary=cur_summary.bullets,
+                            ai_summary_used_ai=cur_summary.used_llm,
                         )
                         await self.store.mark_delivered(sub.id, cur_item.item_id)
                         stats["sent_items"] += 1
@@ -1776,12 +1828,72 @@ class UpdateWatcherPlugin(Star):
             (f"/{PLUGIN_NAME}/rule_backfill", self.api_rule_backfill, ["POST"], "回溯往期 Team Update PDF"),
             (f"/{PLUGIN_NAME}/rule_analyze_tu", self.api_rule_analyze_tu, ["POST"], "按需 AI 分析单期归档 TU"),
             (f"/{PLUGIN_NAME}/rule_season_delete", self.api_rule_season_delete, ["POST"], "删除已归档旧赛季"),
+            (f"/{PLUGIN_NAME}/feed_history", self.api_feed_history, ["GET"], "非规则源历史条目与搜索"),
+            (f"/{PLUGIN_NAME}/feed_analyze_item", self.api_feed_analyze_item, ["POST"], "按需 AI 分析单条非规则源条目"),
+            (f"/{PLUGIN_NAME}/feed_compare", self.api_feed_compare, ["POST"], "多条或区间非规则源 AI 演进对比"),
+            (f"/{PLUGIN_NAME}/storage", self.api_storage_overview, ["GET"], "本地存储占用与明细盘点"),
+            (f"/{PLUGIN_NAME}/storage/action", self.api_storage_action, ["POST"], "本地存储安全分级清理与维护"),
         ]
         for route, handler, methods, desc in routes:
             try:
                 context.register_web_api(route, handler, methods, desc)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[%s] 注册控制台接口 %s 失败：%s", PLUGIN_NAME, route, exc)
+
+    async def _feed_sources_summary(self, subs: list[Subscription]) -> list[dict[str, Any]]:
+        """Aggregate non-rule subscriptions (GitHub Releases / RSS / JSON Feed / Webpage) into overview cards."""
+        grouped: dict[str, list[Subscription]] = {}
+        for sub in subs:
+            if sub.source_type in RULE_SOURCE_KEYS or sub.source_type not in SUPPORTED_SOURCE_TYPES:
+                continue
+            grouped.setdefault(sub.source_key, []).append(sub)
+
+        cards: list[dict[str, Any]] = []
+        for skey, group in grouped.items():
+            primary = next((s for s in group if s.enabled), group[0])
+            snapshot = await self.store.get_source_snapshot(skey)
+            seen_rows = await self.store.list_seen_items(skey, limit=200)
+            src_state = await self.store.get_source_state(skey)
+            ai_cache_count = sum(1 for r in seen_rows if r["ai_summary"])
+            latest_raw: dict[str, Any] | None = None
+            if snapshot and isinstance(snapshot[0], dict):
+                latest_raw = snapshot[0]
+            elif seen_rows:
+                latest_raw = dict(seen_rows[0])
+            latest_item = (
+                {
+                    "item_id": str(latest_raw.get("item_id") or ""),
+                    "title": str(latest_raw.get("title") or ""),
+                    "url": str(latest_raw.get("url") or ""),
+                    "version": str(latest_raw.get("version") or ""),
+                    "published_at": str(latest_raw.get("published_at") or ""),
+                }
+                if latest_raw is not None
+                else None
+            )
+            checked_candidates = [float(s.last_checked_at) for s in group if s.last_checked_at]
+            if src_state.last_checked_at:
+                checked_candidates.append(float(src_state.last_checked_at))
+            last_checked = max(checked_candidates) if checked_candidates else None
+            last_error = src_state.last_error or next((s.last_error for s in group if s.last_error), "")
+            cards.append({
+                "source_key": skey,
+                "source_type": primary.source_type,
+                "name": primary.name or skey,
+                "url": primary.url,
+                "css_selector": primary.css_selector,
+                "enabled": any(s.enabled for s in group),
+                "sub_count": len(group),
+                "enabled_sub_count": sum(1 for s in group if s.enabled),
+                "primary_sub_id": primary.id,
+                "baseline_seeded": any(s.baseline_seeded for s in group),
+                "item_count": len(seen_rows) or len(snapshot),
+                "ai_cache_count": ai_cache_count,
+                "latest_item": latest_item,
+                "last_checked_at": last_checked,
+                "last_error": last_error,
+            })
+        return cards
 
     async def api_state(self):
         if not self._initialized:
@@ -1790,6 +1902,7 @@ class UpdateWatcherPlugin(Star):
         history = await self.store.list_delivery_history(50)
         states = await self.store.list_delivery_states()
         quiet_count = await self.store.count_quiet_queue()
+        feed_sources = await self._feed_sources_summary(subs)
         return json_response({
             "plugin": PLUGIN_NAME,
             "version": "3.0.0",
@@ -1812,6 +1925,7 @@ class UpdateWatcherPlugin(Star):
             },
             "presets": CONSOLE_PRESETS,
             "rule_sources": self._rule_status(),
+            "feed_sources": feed_sources,
             "subscriptions": [self._public_subscription(s) for s in subs],
             "delivery_states": [
                 {**{k: v for k, v in state.items() if k != "target_key"}, "target_masked": _mask_target(str(state.get("target_key") or ""))}
@@ -2019,12 +2133,26 @@ class UpdateWatcherPlugin(Star):
         if not result.items:
             return json_response({"ok": True, "empty": True, "card": None, "text": "", "message": "该来源当前没有可预览的条目。"})
         item = result.items[0]
-        summary = await summarize_item_structured(
-            self.context, item, source_name=sub.name or sub.source_key, enable_llm=False,
+        use_ai_preview = (
+            bool(payload.get("use_ai", True))
+            and bool(self.config.get("enable_llm_summary", True))
+            and bool(sub.summary_enabled)
+        )
+        max_source_chars = _safe_int(
+            self.config.get("summary_max_source_chars", 5000), 5000, minimum=500, maximum=20000
+        )
+        summary = await self._summarize_feed_item(
+            sub,
+            item,
+            enable_llm=use_ai_preview,
+            max_source_chars=max_source_chars,
+            allow_cache_read=True,
+            save_cache_if_exists=True,
         )
         return json_response({
             "ok": True,
             "empty": False,
+            "used_ai": summary.used_llm,
             "card": build_preview_card(item, summary, source_name=sub.name or sub.source_key),
             "text": build_items_text([(item, summary)], source_name=sub.name or sub.source_key),
         })
@@ -2184,6 +2312,176 @@ class UpdateWatcherPlugin(Star):
         except KeyError as exc:
             return error_response(str(exc), status_code=404)
         return json_response({"ok": True, "archive": record})
+
+    async def api_feed_history(self):
+        if not self._initialized:
+            await self.initialize()
+        query_map = getattr(request, "query", None) or {}
+        skey = str(query_map.get("source_key") or "").strip()
+        q = str(query_map.get("query") or "").strip()
+        limit = _safe_int(query_map.get("limit", 50), 50, minimum=1, maximum=200)
+        if not skey:
+            return error_response("请提供 source_key", status_code=400)
+        subs = [s for s in await self.store.list_subscriptions() if s.source_key == skey]
+        primary = next((s for s in subs if s.enabled), subs[0] if subs else None)
+        items = await self.store.list_seen_items(skey, query=q, limit=limit)
+        return json_response({
+            "ok": True,
+            "source_key": skey,
+            "name": primary.name if primary else skey,
+            "source_type": primary.source_type if primary else (skey.split(":", 1)[0] if ":" in skey else ""),
+            "url": primary.url if primary else "",
+            "query": q,
+            "items": items,
+        })
+
+    async def api_feed_analyze_item(self):
+        if not self._initialized:
+            await self.initialize()
+        payload = await request.json(default={})
+        if not isinstance(payload, dict):
+            return error_response("请求体必须是 JSON 对象", status_code=400)
+        skey = str(payload.get("source_key") or "").strip()
+        item_id = str(payload.get("item_id") or "").strip()
+        force = bool(payload.get("force", False))
+        if not skey or not item_id:
+            return error_response("请提供有效的 source_key 与 item_id", status_code=400)
+        row = await self.store.get_seen_item(skey, item_id)
+        if row is None:
+            return error_response("未找到对应历史条目", status_code=404)
+        if row["ai_summary"] and not force:
+            return json_response({"ok": True, "cached": True, "item": row})
+
+        subs = [s for s in await self.store.list_subscriptions() if s.source_key == skey]
+        primary = next((s for s in subs if s.enabled), subs[0] if subs else None)
+        provider_id = (await self._resolve_rule_provider_id(primary.umo if primary else "")) or str(
+            self.config.get("summary_provider_id", "") or ""
+        ).strip()
+        max_source_chars = _safe_int(self.config.get("summary_max_source_chars", 5000), 5000, minimum=500, maximum=20000)
+        item_obj = FeedItem(
+            source_key=row["source_key"],
+            item_id=row["item_id"],
+            title=row["title"],
+            url=row["url"],
+            version=row["version"],
+            published_at=row["published_at"],
+            content_hash=row["content_hash"],
+            excerpt=row["excerpt"],
+            category=primary.source_type if primary else "",
+        )
+        summary = await summarize_item_structured(
+            self.context,
+            item_obj,
+            source_name=primary.name if primary else skey,
+            enable_llm=True,
+            provider_id=provider_id,
+            max_source_chars=max_source_chars,
+        )
+        stored_text = summary.bullets if summary.used_llm and summary.bullets else summary.text
+        await self.store.save_item_ai_summary(skey, item_id, stored_text, used_ai=summary.used_llm)
+        updated = await self.store.get_seen_item(skey, item_id)
+        return json_response({"ok": True, "cached": False, "used_ai": summary.used_llm, "item": updated or row})
+
+    async def api_feed_compare(self):
+        if not self._initialized:
+            await self.initialize()
+        payload = await request.json(default={})
+        if not isinstance(payload, dict):
+            return error_response("请求体必须是 JSON 对象", status_code=400)
+        skey = str(payload.get("source_key") or "").strip()
+        if not skey:
+            return error_response("请提供 source_key", status_code=400)
+        raw_ids = payload.get("item_ids")
+        item_ids = [str(i).strip() for i in raw_ids if str(i).strip()] if isinstance(raw_ids, list) else []
+        recent_count = _safe_int(payload.get("recent_count", 5), 5, minimum=2, maximum=20)
+        focus_query = str(payload.get("focus_query") or "").strip()
+
+        if item_ids:
+            items = await self.store.list_seen_items(skey, item_ids=item_ids, limit=len(item_ids))
+        else:
+            items = await self.store.list_seen_items(skey, query=focus_query, limit=recent_count)
+        if not items:
+            return error_response("该监控源下没有可用于对比的历史条目", status_code=404)
+
+        subs = [s for s in await self.store.list_subscriptions() if s.source_key == skey]
+        primary = next((s for s in subs if s.enabled), subs[0] if subs else None)
+        provider_id = (await self._resolve_rule_provider_id(primary.umo if primary else "")) or str(
+            self.config.get("summary_provider_id", "") or ""
+        ).strip()
+        report, used_ai = await summarize_feed_comparison(
+            self.context,
+            [dict(it) for it in items],
+            source_name=primary.name if primary else skey,
+            source_type=primary.source_type if primary else "",
+            focus_query=focus_query,
+            provider_id=provider_id,
+        )
+        return json_response({
+            "ok": True,
+            "source_key": skey,
+            "source_name": primary.name if primary else skey,
+            "item_count": len(items),
+            "used_ai": used_ai,
+            "report": report,
+        })
+
+    async def api_storage_overview(self):
+        if not self._initialized:
+            await self.initialize()
+        db_overview = await self.store.get_storage_overview()
+        rule_overview = self._rule_store.get_storage_summary()
+        return json_response({
+            "ok": True,
+            "seen_retention_days": _safe_int(self.config.get("seen_retention_days", 90), 90, minimum=1, maximum=3650),
+            "total_bytes": int(db_overview["db_bytes"]) + int(rule_overview["total_bytes"]),
+            "db": db_overview,
+            "rules": rule_overview,
+        })
+
+    async def api_storage_action(self):
+        if not self._initialized:
+            await self.initialize()
+        payload = await request.json(default={})
+        if not isinstance(payload, dict):
+            return error_response("请求体必须是 JSON 对象", status_code=400)
+        action = str(payload.get("action") or "").strip().lower()
+        skey = str(payload.get("source_key") or "").strip()
+
+        if action == "clear_feed_ai_cache":
+            cleared = await self.store.clear_ai_summaries(skey or None)
+            return json_response({"ok": True, "action": action, "cleared": cleared})
+        if action == "clear_rule_ai_cache":
+            cleared = self._rule_store.clear_tu_ai_summaries(skey or None)
+            return json_response({"ok": True, "action": action, "cleared": cleared})
+        if action == "prune_seen_items":
+            days = _safe_int(payload.get("days", self.config.get("seen_retention_days", 90)), 90, minimum=1, maximum=3650)
+            seen_del, deliv_del = await self.store.prune_seen_items_by_days(days, source_key=skey or None)
+            return json_response({"ok": True, "action": action, "days": days, "seen_deleted": seen_del, "delivered_deleted": deliv_del})
+        if action == "trim_source_items":
+            if not skey:
+                return error_response("请指定 source_key", status_code=400)
+            keep_latest = _safe_int(payload.get("keep_latest", 20), 20, minimum=0, maximum=200)
+            deleted = await self.store.trim_source_seen_items(skey, keep_latest)
+            return json_response({"ok": True, "action": action, "source_key": skey, "keep_latest": keep_latest, "deleted": deleted})
+        if action == "clean_orphans":
+            res = await self.store.clean_orphan_sources()
+            return json_response({"ok": True, "action": action, **res})
+        if action == "reset_source_baseline":
+            if not skey:
+                return error_response("请指定要重置基线的 source_key", status_code=400)
+            if skey in RULE_SOURCE_KEYS:
+                return error_response("规则引擎当前基线受保护，禁止通过此入口重置", status_code=400)
+            res = await self.store.reset_source_baseline(skey)
+            return json_response({"ok": True, "action": action, "source_key": skey, **res})
+        if action == "clear_quiet_queue":
+            sub_id_raw = payload.get("sub_id")
+            sub_id = int(sub_id_raw) if sub_id_raw not in (None, "") else None
+            cleared = await self.store.clear_quiet_queue(sub_id)
+            return json_response({"ok": True, "action": action, "cleared": cleared})
+        if action == "vacuum":
+            before, after = await self.store.vacuum()
+            return json_response({"ok": True, "action": action, "bytes_before": before, "bytes_after": after, "reclaimed_bytes": max(0, before - after)})
+        return error_response(f"不支持的存储维护操作：{action}", status_code=400)
 
     # ---- Chat Commands ----
 
@@ -2753,17 +3051,31 @@ class UpdateWatcherPlugin(Star):
             yield event.plain_result(f"订阅 #{target_sub.id}（{target_sub.name}）当前未返回任何条目，无法生成测试推送。")
             return
         item = result.items[0]
-        summary = await summarize_item_structured(
-            self.context, item, source_name=target_sub.name or target_sub.source_key, enable_llm=False,
+        want_ai = (
+            use_ai
+            and bool(self.config.get("enable_llm_summary", True))
+            and bool(target_sub.summary_enabled)
+        )
+        max_source_chars = _safe_int(
+            self.config.get("summary_max_source_chars", 5000), 5000, minimum=500, maximum=20000
+        )
+        summary = await self._summarize_feed_item(
+            target_sub,
+            item,
+            enable_llm=want_ai,
+            max_source_chars=max_source_chars,
+            allow_cache_read=True,
+            save_cache_if_exists=False,
         )
         source_label = f"[测试推送] {target_sub.name or target_sub.source_key}"
         card = build_preview_card(item, summary, source_name=source_label)
         text = build_items_text([(item, summary)], source_name=source_label)
         ok, channel = await self._send_card_or_text_diagnostic(umo, card=card, text=text)
+        ai_tag = "AI 摘要" if summary.used_llm else ("本地原文摘录（AI 降级）" if summary.ai_attempted else "原文摘录")
         if ok:
             yield event.plain_result(
                 f"测试推送已发送：#{target_sub.id} {target_sub.name}（最新条目：{item.title[:60]}）\n"
-                f"通道：{channel} | 说明：未写入基线、已读或投递历史。"
+                f"通道：{channel} | 摘要：{ai_tag} | 说明：未写入基线、已读或投递历史。"
             )
         else:
             yield event.plain_result(f"测试推送失败（{channel}），请检查机器人发消息权限。")
@@ -3032,3 +3344,79 @@ class UpdateWatcherPlugin(Star):
             ensure_ascii=False,
             indent=2,
         )
+
+    @filter.llm_tool(name="query_feed_history")
+    async def query_feed_history(
+        self,
+        event: AstrMessageEvent,
+        source: str = "",
+        query: str = "",
+        limit: int = 8,
+    ) -> str:
+        """查询本地保存的非规则订阅源（GitHub Releases / RSS / JSON Feed / 网页变更）历史记录、已缓存的 AI 摘要与原文摘录，便于回答「最近几个 Release 改了什么」或检索历史帖子。
+
+        Args:
+            source(string): 可选。订阅名称、source_key 或类型关键词（如 "FtcRobotController"、"FTC论坛"、"github"）；留空则返回当前会话全部非规则订阅源的历史。
+            query(string): 可选。按标题、版本号、摘要或正文关键词过滤（如 "AprilTag"、"v12"）。
+            limit(number): 每个来源最多返回的历史条目数（1–20，默认 8）。
+        """
+        if not self._initialized:
+            await self.initialize()
+        cap = _safe_int(limit, 8, minimum=1, maximum=20)
+        req = (source or "").strip().lower()
+        q = (query or "").strip()
+        umo = event.unified_msg_origin
+
+        chat_subs = [
+            s for s in await self.store.list_subscriptions(umo=umo)
+            if s.source_type not in RULE_SOURCE_KEYS and s.source_type in SUPPORTED_SOURCE_TYPES
+        ]
+        if req and req != "all":
+            matched = [
+                s for s in chat_subs
+                if req in s.source_key.lower() or req in s.name.lower() or req == s.source_type.lower()
+            ]
+        else:
+            matched = chat_subs
+
+        if not matched:
+            available = [{"name": s.name, "source_type": s.source_type, "source_key": s.source_key} for s in chat_subs]
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"当前会话未找到匹配的非规则订阅源：{source or '(空)'}",
+                    "available_sources": available,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+
+        seen_keys: set[str] = set()
+        results: list[dict[str, Any]] = []
+        for sub in matched:
+            if sub.source_key in seen_keys:
+                continue
+            seen_keys.add(sub.source_key)
+            rows = await self.store.list_seen_items(sub.source_key, query=q, limit=cap)
+            entries = [
+                {
+                    "item_id": r["item_id"],
+                    "title": r["title"],
+                    "version": r["version"],
+                    "published_at": r["published_at"],
+                    "url": r["url"],
+                    "ai_summary": r["ai_summary"],
+                    "excerpt": r["excerpt"][:600],
+                }
+                for r in rows
+            ]
+            results.append({
+                "name": sub.name,
+                "source_type": sub.source_type,
+                "source_key": sub.source_key,
+                "url": sub.url,
+                "matched_count": len(entries),
+                "items": entries,
+            })
+
+        return json.dumps({"ok": True, "query": q, "sources": results}, ensure_ascii=False, indent=2)

@@ -1042,6 +1042,100 @@ class RuleVersionStore:
             "hint": " ".join(hint_parts),
         }
 
+    # ---- Storage inventory & AI cache maintenance ----
+
+    @staticmethod
+    def _dir_stats(directory: Path) -> tuple[int, int]:
+        if not directory.is_dir():
+            return 0, 0
+        files = 0
+        total_bytes = 0
+        for p in directory.rglob("*"):
+            if p.is_file():
+                files += 1
+                try:
+                    total_bytes += p.stat().st_size
+                except OSError:
+                    pass
+        return files, total_bytes
+
+    def get_storage_summary(self) -> dict[str, Any]:
+        """Summarize disk usage and counts under ``rule_versions/`` for each rule source."""
+        sources: list[dict[str, Any]] = []
+        total_bytes = 0
+        total_files = 0
+        total_tu_ai_cache = 0
+        for key in RULE_SOURCE_KEYS:
+            base = self._dir(key)
+            s_files, s_bytes = self._dir_stats(base)
+            total_bytes += s_bytes
+            total_files += s_files
+
+            tu_archives = self.list_tu_archives(key)
+            tu_ai_count = sum(1 for a in tu_archives if str(a.get("ai_summary") or "").strip())
+            total_tu_ai_cache += tu_ai_count
+
+            hist_files, hist_bytes = self._dir_stats(base / "history")
+            diff_files, diff_bytes = self._dir_stats(base / "diffs")
+            tu_files, tu_bytes = self._dir_stats(base / "tu_archive")
+
+            season_rows: list[dict[str, Any]] = []
+            for s in self.list_seasons(key):
+                sname = str(s.get("season") or "")
+                sf, sb = self._dir_stats(base / "seasons" / sname)
+                season_rows.append({
+                    **s,
+                    "files": sf,
+                    "bytes": sb,
+                })
+
+            cur_slot = self.get_current(key)
+            sources.append({
+                "source_key": key,
+                "label": RULE_SOURCE_SPECS[key].label,
+                "current_version": cur_slot[0].version if cur_slot else "",
+                "total_files": s_files,
+                "total_bytes": s_bytes,
+                "history_files": hist_files,
+                "history_bytes": hist_bytes,
+                "diff_files": diff_files,
+                "diff_bytes": diff_bytes,
+                "tu_archive_count": len(tu_archives),
+                "tu_archive_files": tu_files,
+                "tu_archive_bytes": tu_bytes,
+                "tu_ai_cache_count": tu_ai_count,
+                "seasons": season_rows,
+            })
+
+        return {
+            "total_files": total_files,
+            "total_bytes": total_bytes,
+            "total_tu_ai_cache": total_tu_ai_cache,
+            "sources": sources,
+        }
+
+    def clear_tu_ai_summaries(self, source_key: str | None = None) -> int:
+        """Clear cached AI summaries in ``tu_archive/*.json`` while preserving extracted TU text."""
+        keys = (source_key,) if (source_key and source_key in RULE_SOURCE_KEYS) else RULE_SOURCE_KEYS
+        cleared = 0
+        for key in keys:
+            tdir = self._tu_archive_dir(key)
+            if not tdir.is_dir():
+                continue
+            for jpath in sorted(tdir.glob("*.json")):
+                try:
+                    data = json.loads(jpath.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if str(data.get("ai_summary") or "").strip():
+                    data["ai_summary"] = ""
+                    data["used_ai"] = False
+                    _atomic_write(jpath, json.dumps(data, ensure_ascii=False, indent=1))
+                    cleared += 1
+        return cleared
+
 
 # ─── Official page adapters ────────────────────────────────────────────────
 
