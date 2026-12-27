@@ -77,4 +77,4 @@
 
 ## License
 
-[CC BY-NC 4.0](LICENSE)（Creative Commons Attribution-NonCommercial 4.0 International）
+[GNU AGPL-3.0](LICENSE)（GNU Affero General Public License v3.0）
