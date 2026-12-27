@@ -191,7 +191,7 @@ class FakeFetcher:
     async def fetch_github_releases(self, url, **kwargs):
         return self._next(kwargs.get("source_key", ""), **kwargs)
 
-    async def fetch_image_bytes(self, *args, **kwargs):
+    async def fetch_image_bytes(self, *args: Any, **kwargs: Any) -> bytes:
         raise AssertionError("no image expected")
 
     async def close(self):
@@ -1342,7 +1342,7 @@ class V3FeaturesTest(BaseWatcherTest):
 
         out = await collect(instance.cmd_watch_status(FakeEvent("/watch_status detail", umo=umo)))
         text = out[0]
-        self.assertIn("v3.0.0", text)
+        self.assertIn(f"v{plugin_module.PLUGIN_VERSION}", text)
         self.assertIn("TU15 (HTML)", text)
         self.assertIn("夜间暂存条目", text)
         self.assertNotIn(raw_oc, text)
@@ -1574,7 +1574,7 @@ class V3FeaturesTest(BaseWatcherTest):
         tags = [t["text"]["content"] for t in card["header"]["text_tag_list"]]
         self.assertLessEqual(len(tags), 3)
         self.assertEqual(tags[0], "HTML")
-        self.assertIn("官方 TU 摘要", tags)
+        self.assertIn("AI 摘要", tags)
         self.assertFalse(any("0" in t for t in tags))
 
     async def test_season_rollover_archives_old_season_and_rebuilds_baseline(self) -> None:
@@ -1684,6 +1684,302 @@ class V3FeaturesTest(BaseWatcherTest):
         del_resp = await instance.api_rule_season_delete()
         self.assertEqual(del_resp.status_code, 200)
         self.assertEqual(rs.list_seasons("frc_rules"), [])
+
+    async def test_plugin_version_single_source_of_truth(self) -> None:
+        """PLUGIN_VERSION, api_state, and /watch_status must stay synced with metadata.yaml."""
+        meta_text = (PLUGIN_DIR / "metadata.yaml").read_text(encoding="utf-8")
+        self.assertIn(f'version: "{plugin_module.PLUGIN_VERSION}"', meta_text)
+        instance, _ = await self.build(FakeFetcher([]))
+        resp = await instance.api_state()
+        state = json.loads(resp.body.decode("utf-8"))
+        self.assertEqual(state["version"], plugin_module.PLUGIN_VERSION)
+
+        ev = FakeEvent("/watch_status")
+        replies = await collect(instance.cmd_watch_status(ev))
+        self.assertTrue(replies)
+        self.assertIn(f"v{plugin_module.PLUGIN_VERSION}", replies[0])
+
+    async def test_low_resolution_cover_and_github_atom_avatar_blocked(self) -> None:
+        """GitHub Atom 30x30/60x60 avatars and low-res raster images must never become stretched card covers."""
+        import struct
+
+        self.assertTrue(fetchers.is_low_quality_cover_url("https://avatars.githubusercontent.com/u/82099364?s=60&v=4"))
+        self.assertTrue(fetchers.is_low_quality_cover_url("https://img.shields.io/badge/build-passing-green.svg"))
+        self.assertTrue(fetchers.is_low_quality_cover_url("https://example.org/banner.jpg", width="30", height="30"))
+        self.assertFalse(fetchers.is_low_quality_cover_url("https://www.firstinspires.org/hubfs/blog/banner.jpg"))
+
+        def make_png(w: int, h: int) -> bytes:
+            return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", w, h) + b"\x08\x02\x00\x00\x00"
+
+        def make_gif(w: int, h: int) -> bytes:
+            return b"GIF89a" + struct.pack("<HH", w, h) + b"\x00\x00\x00"
+
+        def make_jpeg(w: int, h: int) -> bytes:
+            sof0_body = struct.pack(">BHHB", 8, h, w, 3)
+            return b"\xff\xd8\xff\xc0" + struct.pack(">H", len(sof0_body) + 2) + sof0_body + b"\xff\xd9"
+
+        def make_webp_vp8x(w: int, h: int) -> bytes:
+            return (
+                b"RIFF" + struct.pack("<I", 22) + b"WEBP" + b"VP8X"
+                + struct.pack("<I", 10) + b"\x00\x00\x00\x00"
+                + (w - 1).to_bytes(3, "little") + (h - 1).to_bytes(3, "little")
+            )
+
+        self.assertEqual(fetchers.probe_image_dimensions(make_png(60, 60)), (60, 60))
+        self.assertEqual(fetchers.probe_image_dimensions(make_png(640, 360)), (640, 360))
+        self.assertEqual(fetchers.probe_image_dimensions(make_gif(400, 200)), (400, 200))
+        self.assertEqual(fetchers.probe_image_dimensions(make_jpeg(800, 450)), (800, 450))
+        self.assertEqual(fetchers.probe_image_dimensions(make_webp_vp8x(600, 300)), (600, 300))
+
+        gh_atom = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+          <title>Release notes from DemoRepo</title>
+          <entry>
+            <id>tag:github.com,2008:Repository/1/v1.0.0</id>
+            <updated>2026-12-25T07:12:00Z</updated>
+            <link rel="alternate" type="text/html" href="https://github.com/org/demo/releases/tag/v1.0.0"/>
+            <title>Demo v1.0.0</title>
+            <content type="html">&lt;p&gt;Release notes&lt;/p&gt;</content>
+            <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/82099364?s=60&amp;v=4"/>
+          </entry>
+        </feed>"""
+        parsed = fetchers.parse_rss_feed(
+            gh_atom,
+            url="https://github.com/org/demo/releases.atom",
+            source_key="github_releases:org/demo",
+            category="github_releases",
+        )
+        self.assertEqual(len(parsed.items), 1)
+        self.assertEqual(parsed.items[0].image_url, "")
+
+        # _upload_lark_cover must reject 60x60 raster bytes and allow 640x360 raster bytes
+        class _ImageStubFetcher(FakeFetcher):
+            def __init__(self, payload: bytes) -> None:
+                super().__init__([])
+                self._payload = payload
+
+            async def fetch_image_bytes(self, *args: Any, **kwargs: Any) -> bytes:
+                return self._payload
+
+        upload_calls: list[Any] = []
+
+        class _FakeResp:
+            def __init__(self, key: str) -> None:
+                self.data = types.SimpleNamespace(image_key=key)
+
+            def success(self) -> bool:
+                return True
+
+        class _FakeImageAPI:
+            async def acreate(self, req: Any) -> _FakeResp:
+                upload_calls.append(req)
+                return _FakeResp("img_ok_123")
+
+        fake_lark_api = types.SimpleNamespace(im=types.SimpleNamespace(v1=types.SimpleNamespace(image=_FakeImageAPI())))
+
+        # Install minimal lark_oapi stub for _upload_lark_cover
+        class _ReqBuilder:
+            def image_type(self, *_a: Any) -> _ReqBuilder:
+                return self
+
+            def image(self, *_a: Any) -> _ReqBuilder:
+                return self
+
+            def request_body(self, *_a: Any) -> _ReqBuilder:
+                return self
+
+            def build(self) -> dict[str, str]:
+                return {"ok": "1"}
+
+        lark_im_v1: Any = types.ModuleType("lark_oapi.api.im.v1")
+        lark_im_v1.CreateImageRequest = types.SimpleNamespace(builder=_ReqBuilder)
+        lark_im_v1.CreateImageRequestBody = types.SimpleNamespace(builder=_ReqBuilder)
+        saved_mods = {k: sys.modules.get(k) for k in ("lark_oapi", "lark_oapi.api", "lark_oapi.api.im", "lark_oapi.api.im.v1")}
+        for mod_name in ("lark_oapi", "lark_oapi.api", "lark_oapi.api.im"):
+            m: Any = types.ModuleType(mod_name)
+            m.__path__ = []
+            sys.modules[mod_name] = m
+        sys.modules["lark_oapi.api.im.v1"] = lark_im_v1
+        try:
+            inst_small, _ = await self.build(_ImageStubFetcher(make_png(60, 60)))
+            self.assertEqual(await inst_small._upload_lark_cover(fake_lark_api, "https://cdn.example.org/thumb.png"), "")
+            self.assertEqual(len(upload_calls), 0)
+
+            inst_big, _ = await self.build(_ImageStubFetcher(make_png(640, 360)))
+            self.assertEqual(await inst_big._upload_lark_cover(fake_lark_api, "https://cdn.example.org/banner.png"), "img_ok_123")
+            self.assertEqual(len(upload_calls), 1)
+        finally:
+            for k, old_v in saved_mods.items():
+                if old_v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old_v
+
+    async def test_admin_cross_chat_watch_test_and_probe_deliver_only_to_current_chat(self) -> None:
+        """Admin /watch_test and /watch_probe fall back across chats while sending test payloads only to current chat."""
+        item = FeedItem(
+            source_key="github_releases:first-tech-challenge/ftcrobotcontroller",
+            item_id="ghrel:v12",
+            title="v12.0",
+            url="https://github.com/FIRST-Tech-Challenge/FtcRobotController/releases/tag/v12.0",
+            version="v12.0",
+            published_at="2026-09-13 02:03",
+            content_hash="abc123",
+            excerpt="SDK v12.0 release notes.",
+            category="github_releases",
+        )
+        res = FetchResult(items=[item], not_modified=False, content_hash="abc123", status_code=200)
+        instance, _ = await self.build(FakeFetcher([res, res]), {"enable_llm_summary": False})
+
+        main_umo = "aiocqhttp:GroupMessage:main_group"
+        test_umo = "aiocqhttp:GroupMessage:test_group"
+        sub_main, _ = await instance.store.upsert_subscription(
+            umo=main_umo,
+            source_type="github_releases",
+            url="https://github.com/FIRST-Tech-Challenge/FtcRobotController/releases",
+            name="FTC SDK (FtcRobotController)",
+            summary_enabled=False,
+        )
+
+        # Cross-chat /watch_test by numeric ID from test_group
+        ev_test = FakeEvent(f"/watch_test {sub_main.id}", umo=test_umo)
+        replies = await collect(instance.cmd_watch_test(ev_test))
+        self.assertTrue(replies)
+        self.assertIn("跨群预览，仅发至本群", replies[0])
+        self.assertEqual([u for u, _ in self.context.sent], [test_umo])
+
+        # Cross-chat /watch_probe by substring name from test_group
+        ev_probe = FakeEvent("/watch_probe sdk", umo=test_umo)
+        probe_replies = await collect(instance.cmd_watch_probe(ev_probe))
+        self.assertTrue(probe_replies)
+        self.assertIn("跨群", probe_replies[0])
+        self.assertIn("v12.0", probe_replies[0])
+
+        # Local chat subscription still takes priority when both chats share a keyword
+        sub_local, _ = await instance.store.upsert_subscription(
+            umo=test_umo,
+            source_type="rss",
+            url="https://example.org/local-sdk.xml",
+            name="Local SDK Feed",
+        )
+        matched = await instance._find_subscription_in_chat(test_umo, "sdk", allow_cross_chat=True)
+        assert matched is not None
+        self.assertEqual(matched.id, sub_local.id)
+
+    async def test_store_ai_summary_storage_cleanup_and_vacuum(self) -> None:
+        """seen_items AI cache, storage overview, trim/clear actions, and WAL VACUUM must all succeed."""
+        instance, _ = await self.build(FakeFetcher([]))
+        st = instance.store
+        skey = "github_releases:org/repo"
+        for idx in range(5):
+            await st.record_seen_item(
+                source_key=skey,
+                item_id=f"ghrel:{idx}",
+                title=f"Release v1.{idx}",
+                url=f"https://github.com/org/repo/releases/tag/v1.{idx}",
+                version=f"v1.{idx}",
+                published_at=f"2026-12-2{idx} 10:00",
+                content_hash=f"h{idx}",
+                excerpt="x" * 200,
+            )
+            await st._require_conn().execute(
+                "UPDATE seen_items SET seen_at = ? WHERE source_key = ? AND item_id = ?",
+                (1700000000.0 + idx * 100.0, skey, f"ghrel:{idx}"),
+            )
+        await st._require_conn().commit()
+        saved = await st.save_item_ai_summary(skey, "ghrel:4", "## 一句话重点\n- 关键修复", used_ai=True)
+        self.assertTrue(saved)
+
+        ov = await st.get_storage_overview()
+        self.assertEqual(ov["counts"]["seen_items"], 5)
+        self.assertEqual(ov["per_source"][0]["ai_cache_count"], 1)
+
+        cleared = await st.clear_ai_summaries(skey)
+        self.assertEqual(cleared, 1)
+
+        removed = await st.trim_source_seen_items(skey, keep_latest=2)
+        self.assertEqual(removed, 3)
+        remaining = await st.list_seen_items(skey, limit=10)
+        self.assertEqual([r["item_id"] for r in remaining], ["ghrel:4", "ghrel:3"])
+
+        before_bytes, after_bytes = await st.vacuum()
+        self.assertGreater(before_bytes, 0)
+        self.assertGreater(after_bytes, 0)
+
+    async def test_non_rule_ai_push_cards_and_query_feed_history(self) -> None:
+        """Verify GitHub card tags/buttons/fallback note, rule change stats footer, and query_feed_history tool."""
+        gh_item = FeedItem(
+            source_key="github_releases:first-tech-challenge/ftcrobotcontroller",
+            item_id="ghrel:v12",
+            title="v12.0",
+            url="https://github.com/FIRST-Tech-Challenge/FtcRobotController/releases/tag/v12.0",
+            version="v12.0",
+            published_at="2026-09-13 02:03",
+            content_hash="h12",
+            excerpt="Added AprilTag improvements.",
+            category="github_releases",
+        )
+        ai_card = cards.build_item_card(
+            gh_item,
+            summarizer.SummaryResult(text="ok", bullets="## 一句话重点\n- 改进 AprilTag", used_llm=True, ai_attempted=True),
+            source_name="FTC SDK",
+        )
+        ai_tags = [t["text"]["content"] for t in ai_card["header"]["text_tag_list"]]
+        self.assertIn("AI 摘要", ai_tags)
+        self.assertIn("查看 Release", json.dumps(ai_card, ensure_ascii=False))
+
+        fallback_card = cards.build_item_card(
+            gh_item,
+            summarizer.SummaryResult(text="raw", bullets="Added AprilTag improvements.", used_llm=False, ai_attempted=True),
+            source_name="FTC SDK",
+        )
+        self.assertIn(summarizer.AI_FALLBACK_NOTE, json.dumps(fallback_card, ensure_ascii=False))
+
+        disabled_card = cards.build_item_card(
+            gh_item,
+            summarizer.SummaryResult(text="raw", bullets="Added AprilTag improvements.", used_llm=False, ai_attempted=False),
+            source_name="FTC SDK",
+        )
+        disabled_tags = [t["text"]["content"] for t in disabled_card["header"]["text_tag_list"]]
+        self.assertIn("原文摘录", disabled_tags)
+        self.assertNotIn(summarizer.AI_FALLBACK_NOTE, json.dumps(disabled_card, ensure_ascii=False))
+
+        rule_card = cards.build_rule_update_card(
+            source_label="FTC",
+            old_version="TU14",
+            new_version="TU15",
+            summary_text="## 一句话重点\n- 更新了赛场规则",
+            counts={"added": 2, "modified": 3, "removed": 1},
+            source_format="html",
+            used_ai=True,
+        )
+        self.assertIn("**变更统计**：新增 2 条 · 修改 3 条 · 删除 1 条", json.dumps(rule_card, ensure_ascii=False))
+
+        # query_feed_history returns cached AI summaries for non-rule subscriptions in current chat
+        instance, _ = await self.build(FakeFetcher([]))
+        umo = "aiocqhttp:GroupMessage:100"
+        await instance.store.upsert_subscription(
+            umo=umo,
+            source_type="github_releases",
+            url="https://github.com/FIRST-Tech-Challenge/FtcRobotController/releases",
+            name="FTC SDK (FtcRobotController)",
+        )
+        await instance.store.record_seen_item(
+            source_key=gh_item.source_key,
+            item_id=gh_item.item_id,
+            title=gh_item.title,
+            url=gh_item.url,
+            version=gh_item.version,
+            published_at=gh_item.published_at,
+            content_hash=gh_item.content_hash,
+            excerpt=gh_item.excerpt,
+        )
+        await instance.store.save_item_ai_summary(gh_item.source_key, gh_item.item_id, "AI 缓存摘要：支持新 AprilTag", used_ai=True)
+        ev = FakeEvent("query", umo=umo)
+        raw = await instance.query_feed_history(ev, source="FtcRobotController", query="v12")
+        payload = json.loads(raw)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["sources"][0]["items"][0]["ai_summary"], "AI 缓存摘要：支持新 AprilTag")
 
 
 if __name__ == "__main__":

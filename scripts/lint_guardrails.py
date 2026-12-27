@@ -18,6 +18,7 @@ SKIP_DIRS = {".git", ".scratch", "__pycache__", ".pytest_cache", ".ruff_cache", 
 RE_CARDKIT = re.compile(r"\bcardkit\.v1\.card\b")
 RE_DETACHED = re.compile(r"\bDETACHED_PROCESS\b")
 RE_PS_NULL_REDIR = re.compile(r"(?:^|[^|])\d*>\s*\$null\b", re.IGNORECASE)
+RE_HARDCODED_MAIN_VERSION = re.compile(r"""(?:"version"\s*:\s*"v?\d+\.\d+\.\d+"|状态检查\s*·\s*v\d+\.\d+\.\d+)""")
 
 
 def _iter_repo_files(root: Path) -> list[Path]:
@@ -50,9 +51,14 @@ def check_file(path: Path, *, repo_root: Path = REPO_ROOT) -> list[str]:
                 continue
             if RE_CARDKIT.search(line):
                 errors.append(
-                    f"{rel}:{lineno}: Do not use cardkit.v1.card (RobotLab lacks cardkit:card:write, error 99991672). "
+                    f"{rel}:{lineno}: Do not use Feishu CardKit API (requires extra cardkit:card:write scope, error 99991672). "
                     "Use im.v1.message.acreate(msg_type='interactive', content=json.dumps(card)) "
                     "(see main.py:_send_lark_card)."
+                )
+            if path.name == "main.py" and RE_HARDCODED_MAIN_VERSION.search(line):
+                errors.append(
+                    f"{rel}:{lineno}: Do not hardcode plugin version strings in main.py. "
+                    "Use PLUGIN_VERSION (loaded from metadata.yaml) as the single source of truth."
                 )
             if RE_DETACHED.search(line):
                 errors.append(
